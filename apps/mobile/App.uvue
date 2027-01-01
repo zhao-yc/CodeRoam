@@ -61,9 +61,7 @@ button::after { border: none; }
 /* 执行过程保留直线底边，并对齐正文两端。 */
 .chat-workspace.workspace-wide #conversation-page .process-toggle { align-self: stretch; }
 
-/* 沿用 PNG 的透明轮廓，用滤镜将图标统一为靛蓝。 */
-:is(.workspace-empty-icon, .task-notice-chevron) {
-  filter: brightness(0) invert(28%) sepia(66%) saturate(1591%) hue-rotate(221deg) brightness(86%);
-}
+/* 空白引导和通知入口沿用页面的靛蓝强调色。 */
+.workspace-empty-icon, .task-notice-chevron { --app-icon-color: #4546bd; }
 /* #endif */
 </style>

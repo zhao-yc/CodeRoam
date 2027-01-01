@@ -1,12 +1,39 @@
-<template><image :class="{ 'app-icon-muted': tone == 'muted' }" :src="'/static/icons/' + name + '-' + tone + '.png'" :style="{ width: size + 'px', height: size + 'px' }" mode="aspectFit" /></template>
+<template>
+  <!-- #ifdef WEB -->
+  <svg class="app-icon" :class="['app-icon-' + tone, 'app-icon-' + name]" :style="{ width: size + 'px', height: size + 'px', '--app-icon-mask': 'url(' + source + ')' }" aria-hidden="true" focusable="false">
+    <rect width="100%" height="100%" fill="currentColor" />
+  </svg>
+  <!-- #endif -->
+  <!-- #ifndef WEB -->
+  <image :src="source" :style="{ width: size + 'px', height: size + 'px' }" mode="aspectFit" />
+  <!-- #endif -->
+</template>
 <script setup lang="uts">
-// 图标使用随包提供的 PNG，原生与 Web 不依赖远程字体或 SVG 渲染能力。
-withDefaults(defineProps<{ name: string, size?: number, tone?: string }>(), { size: 22, tone: 'dark' })
+import { computed } from 'vue'
+
+const props = withDefaults(defineProps<{ name: string, size?: number, tone?: string }>(), { size: 22, tone: 'dark' })
+const source = computed((): string => '/static/icons/' + props.name + '-' + props.tone + '.png')
 </script>
 
 <style scoped>
 /* #ifdef WEB */
-/* 保留原线稿和透明度，将次要图标统一为冷灰。 */
-.app-icon-muted:not(.workspace-empty-icon) { filter: brightness(0) invert(40%) sepia(13%) saturate(626%) hue-rotate(179deg) brightness(92%); }
+/* PNG 提供透明轮廓，SVG 使用 CSS 前景色绘制，让浏览器暗化网页时能像处理文字一样调整图标。 */
+.app-icon {
+  --app-icon-tone: #1a2135;
+  display: block;
+  flex-shrink: 0;
+  color: var(--app-icon-color, var(--app-icon-tone));
+  -webkit-mask: var(--app-icon-mask) center / contain no-repeat;
+  mask: var(--app-icon-mask) center / contain no-repeat;
+}
+.app-icon-muted { --app-icon-tone: #596479; }
+.app-icon-light { --app-icon-tone: #ffffff; }
+.app-icon-warning { --app-icon-tone: #b78324; }
+.app-icon-warning.app-icon-alert-circle { --app-icon-tone: #bf6a60; }
+.app-icon-danger { --app-icon-tone: #d92d20; }
+.app-icon-success { --app-icon-tone: #16803d; }
+.app-icon-info { --app-icon-tone: #286bc1; }
+.app-icon-paused { --app-icon-tone: #b35a16; }
+.app-icon-skipped { --app-icon-tone: #8055b3; }
 /* #endif */
 </style>
