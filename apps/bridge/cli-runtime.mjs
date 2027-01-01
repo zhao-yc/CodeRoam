@@ -7,7 +7,6 @@ import { BridgeError, validateRequest, WRITE_METHODS } from '../../packages/prot
 import { InstanceHub } from './instance-hub.mjs';
 import { Journal } from './journal.mjs';
 import { NewThreadService } from './new-thread-service.mjs';
-import { permissionState } from './permissions.mjs';
 import { executionSettings } from './model-settings.mjs';
 import { CliAppServer, resolveCli, unknown } from './cli-app-server.mjs';
 import { CliConversation, cliSummary, threadKey, bad, unsupported } from './cli-conversation.mjs';
@@ -294,7 +293,7 @@ export class CliRuntime extends EventEmitter {
     }
     if (method === 'thread.permissions.read' || method === 'thread.settings.read') {
       if (!session?.devices.has(deviceId)) throw missing();
-      if (method === 'thread.permissions.read') return permissionState(session.state);
+      if (method === 'thread.permissions.read') return session.permissions();
       return {settings:executionSettings(session.state),models:[]};
     }
     if (!['thread.create','turn.send','turn.stop','approval.reply'].includes(method)) throw unsupported();

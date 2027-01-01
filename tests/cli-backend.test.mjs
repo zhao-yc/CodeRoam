@@ -32,7 +32,7 @@ function fixture(t,options={}) {
       if (method==='thread/name/set' && server.noName) throw new Error('敏感错误');
       if (method==='thread/resume' && server.busy) throw new BridgeError('THREAD_IN_USE','已占用');
       if (method==='thread/start' || method==='thread/resume' || method==='thread/read') {
-        return {thread:server.thread,approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:{type:'readOnly'}};
+        return {thread:server.thread,approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:{type:'readOnly'},...server.permissions};
       }
       if (method==='turn/start') {
         if (server.disconnect) { await server.close(); throw new BridgeError('OUTCOME_UNKNOWN','结果未确认',true); }
@@ -97,6 +97,26 @@ test('CLI 首条发送核对权限、订阅和实例，重复编号去重，拒�
   await assert.rejects(request('turn.stop',{threadId,expectedTurnId:'其他'}),{code:'STALE_TURN'});
   await request('turn.stop',{threadId,expectedTurnId:'turn-1'});
   assert.deepEqual(server.calls.at(-1),{method:'turn/interrupt',params:{threadId,turnId:'turn-1'}});
+});
+
+test('CLI 只读与自动审查组合沿用原权限，不能降级审查或误认定制沙箱',async t=>{
+  const {request,server,threadId,hub} = await fixture(t);
+  server.permissions = {approvalsReviewer:'auto_review',sandbox:{type:'readOnly',networkAccess:false}};
+  const {snapshot} = await request('thread.watch',{threadId});
+  const actual = await request('thread.permissions.read',{threadId});
+  assert.equal(actual.mode,'read-only');
+  assert.deepEqual(snapshot.permissionSettings,actual);
+  const settings = hub.runtimes.get('test-host').sessions.get(threadId).state.latestThreadSettings;
+  const extra = {firstMessageGuard:{permissionRevision:actual.revision,confirmedFullAccess:false}};
+  const params = {threadId,text:'只读验证'};
+  settings.approvalsReviewer = 'user';
+  await assert.rejects(request('turn.send',params,extra),{code:'PERMISSIONS_CHANGED'});
+  settings.approvalsReviewer = 'auto_review';
+  settings.activePermissionProfile = {id:'custom'};
+  await assert.rejects(request('turn.send',params,extra),{code:'PERMISSIONS_UNAVAILABLE'});
+  settings.activePermissionProfile = null;
+  await request('turn.send',params,extra);
+  assert.deepEqual(Object.keys(server.calls.at(-1).params).sort(),['clientUserMessageId','input','threadId']);
 });
 
 test('CLI 创建后命名失败保留已创建编号，不把内部错误暴露给手机',async t=>{

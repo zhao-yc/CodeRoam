@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { BridgeError, validateTurnInput } from '../../packages/protocol/contracts.mjs';
 import { normalizeConversation } from './conversation.mjs';
 import { recentConversationPage, RECENT_CONVERSATION_OPTIONS } from './conversation-page.mjs';
-import { firstMessagePermissions, permissionState } from './permissions.mjs';
+import { permissionState } from './permissions.mjs';
 import { unknown } from './cli-app-server.mjs';
 
 export const threadKey = id => typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
@@ -55,6 +55,19 @@ export class CliConversation {
   get current() { return this.state.turns.findLast(turn => turn.status === 'inProgress'); }
   get busy() { return Boolean(this.current || this.starting || this.pending.size); }
 
+  /** CLI 可在只读沙箱中启用自动审查。显示实际沙箱，版本指纹仍包含原审查方式。 */
+  permissions() {
+    const current = permissionState(this.state);
+    const settings = this.state.latestThreadSettings;
+    const profile = settings.activePermissionProfile?.id;
+    const sandbox = settings.sandboxPolicy;
+    if (current.mode === 'custom' && settings.approvalPolicy === 'on-request' &&
+        ['auto_review','guardian_subagent'].includes(settings.approvalsReviewer) &&
+        sandbox?.type === 'readOnly' && sandbox.networkAccess !== true &&
+        (profile == null || profile === ':read-only')) return {...current,mode:'read-only'};
+    return current;
+  }
+
   snapshot() {
     const requests = Array.from(this.pending, ([id, entry]) => ({ id, method:entry.method, params:entry.params }));
     const raw = normalizeConversation({ ...this.state, requests }, RECENT_CONVERSATION_OPTIONS);
@@ -62,7 +75,7 @@ export class CliConversation {
       connectionBackend:'cli', threadId:raw.threadId, title:raw.title, cwd:raw.cwd, messages:raw.messages, turns:raw.turns,
       status:raw.status, activeTurnId:raw.activeTurnId, approvals:raw.approvals, questionGroups:[],
       updatedAt:raw.updatedAt, latestTurn:raw.latestTurn, activity:raw.activity,
-      executionSettings:raw.executionSettings, permissionSettings:raw.permissionSettings,
+      executionSettings:raw.executionSettings, permissionSettings:this.permissions(),
       notificationState:raw.notificationState, supportsAttachments:false, supportsImages:false,
     });
   }
@@ -178,13 +191,15 @@ export class CliConversation {
       validateTurnInput(p);
       if (typeof p.text !== 'string' || !p.text.trim() || p.text.length > 32000) throw bad();
       if (this.busy) throw new BridgeError('TURN_ACTIVE','请等待当前回合结束后再发送');
-      const permission = permissionState(this.state);
+      const permission = this.permissions();
       if (!['default','auto-review','read-only'].includes(permission.mode))
         throw new BridgeError('PERMISSIONS_UNAVAILABLE','无法核实 CLI 的受限权限，已保留输入');
       if (this.needsGuard && guard === undefined) throw new BridgeError('PERMISSIONS_CHANGED','请先核对首条消息的权限');
       if (guard !== undefined) {
         if (!guard || typeof guard.confirmedFullAccess !== 'boolean' || !only(guard,['permissionRevision','confirmedFullAccess'])) throw bad();
-        firstMessagePermissions(this.state, guard);
+        // 只比对当前权限，不把手机显示档位重新应用到 CLI，以免改变原审查人或沙箱。
+        if (guard.permissionRevision !== permission.revision)
+          throw new BridgeError('PERMISSIONS_CHANGED','电脑权限已变化，请重新确认后发送');
       }
       this.starting = true;
       try {
