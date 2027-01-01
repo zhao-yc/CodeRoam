@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -116,10 +117,13 @@ export class CliRuntime extends EventEmitter {
       this.publish();
       this.emit('maintenance');
     });
-    server.on('notification', (method,p) => this.sessions.get(p.threadId)?.notify(method,p));
+    server.on('notification', (method,p) => {
+      const session = this.sessions.get(p.threadId);
+      if (session && !session.observing) session.notify(method,p);
+    });
     server.on('request', frame => {
       const session = this.sessions.get(frame.params?.threadId);
-      if (!session?.receiveApproval(frame)) server.write({id:frame.id,error:{code:-32601,message:'不支持此 CLI 请求'}});
+      if (session?.observing || !session?.receiveApproval(frame)) server.write({id:frame.id,error:{code:-32601,message:'不支持此 CLI 请求'}});
     });
     try {
       const result = await server.initialize();
@@ -145,7 +149,7 @@ export class CliRuntime extends EventEmitter {
     this.viewers.clear();
     for (const session of this.sessions.values()) { session.devices.clear(); this.releaseIdle(session); }
   }
-  managementIdle() { return !this.running.size && ![...this.sessions.values()].some(s=>s.busy); }
+  managementIdle() { return !this.running.size && ![...this.sessions.values()].some(s=>!s.observing && s.busy); }
   setManagementDraining(value) { this.draining = value; }
   setBackgroundSyncEnabled(value) { this.background = value; }
   async close() {
@@ -215,6 +219,13 @@ export class CliRuntime extends EventEmitter {
 
   /** 手机离开后允许进行中的任务和审批继续，空闲时释放 CLI 持有的写入权。 */
   releaseIdle(session) {
+    if (session.observing) {
+      if (!session.devices.size && this.sessions.get(session.state.id) === session) {
+        this.sessions.delete(session.state.id);
+        session.close();
+      }
+      return;
+    }
     if (session.busy || session.devices.size || session.releaseTimer) return;
     const id = session.state.id;
     session.releaseTimer = setTimeout(() => {
@@ -237,6 +248,61 @@ export class CliRuntime extends EventEmitter {
     return session;
   }
 
+  // 只读跟随不使用 resume 续租。刷新必须重新验证账号、会话与工作区，不跨实例重试。
+  follow(session) {
+    const {server,state:{id,cwd}} = session;
+    const subscribed = () => this.sessions.get(id) === session && session.devices.size && !server.closed;
+    if (!subscribed() || session.observerTimer) return;
+    session.observerTimer = setTimeout(async () => {
+      try {
+        const {data} = await server.call('thread/list',{...userThreads,useStateDbOnly:true,includedThreadIds:[id],limit:1});
+        if (data?.length !== 1 || data[0]?.id !== id || data[0].cwd !== cwd) throw changed();
+        const result = await this.readProgress(server,data[0]);
+        if (!subscribed()) return;
+        const fresh = new CliConversation(server,result,()=>{});
+        if (session.paused || !isDeepStrictEqual(fresh.state,session.state)) {
+          session.state = fresh.state;
+          session.paused = false;
+          this.update(session,true);
+        }
+      } catch (e) {
+        if (subscribed()) {
+          const invalid = e?.code === 'INSTANCE_CHANGED' || e?.code === 'THREAD_NOT_FOUND';
+          const notify = !session.paused || (invalid && session.state.turns.length);
+          if (invalid) { session.state.turns = []; session.state.title = ''; }
+          session.paused = true;
+          if (notify) this.update(session,true);
+        }
+      } finally {
+        session.observerTimer = null;
+        this.follow(session);
+      }
+    },session.current && !session.paused ? 1000 : 3000);
+    session.observerTimer.unref();
+  }
+
+  async readProgress(server,row,turns) {
+    const threadId = row.id;
+    if (turns === undefined) {
+      try {
+        const page = await server.call('thread/turns/list',{threadId,itemsView:'full',sortDirection:'desc',limit:30});
+        if (!Array.isArray(page.data)) throw bad();
+        turns = page.data.slice().reverse();
+      } catch (e) { if (!['CLI_METHOD_UNAVAILABLE','THREAD_IN_USE'].includes(e?.code)) throw e; }
+    }
+    if (!turns) {
+      const {thread} = await server.call('thread/read',{threadId,includeTurns:true});
+      if (thread?.id !== threadId || thread.cwd !== row.cwd) throw changed();
+      if (!Array.isArray(thread.turns)) throw bad();
+      turns = thread.turns.slice();
+    }
+    // 只修正外部进程仍在执行、CLI 以未结束的 interrupted 返回的末轮。
+    const last = turns.at(-1);
+    if (last?.status === 'interrupted' && Number.isFinite(last.startedAt) && last.completedAt === null &&
+        last.durationMs == null && last.error == null) turns[turns.length-1] = {...last,status:'inProgress'};
+    return {thread:{...row,turns},observing:true,supportsImages:false};
+  }
+
   async open(id, readOnly) {
     if (!threadKey(id)) throw bad();
     // 预取、释放和正式恢复可能连续到达，等待后重新检查，避免并发申请两次写入权。
@@ -245,8 +311,8 @@ export class CliRuntime extends EventEmitter {
     if (this.sessions.size + this.opening.size >= 32) throw limit();
     const server = this.server;
     const load = async () => {
-      const {data} = await server.call('thread/list',{...userThreads,includedThreadIds:[id],limit:1});
-      if (data.length !== 1 || data[0].id !== id) throw missing();
+      const {data} = await server.call('thread/list',{...userThreads,useStateDbOnly:true,includedThreadIds:[id],limit:1});
+      if (data.length !== 1 || data[0].id !== id || typeof data[0].cwd !== 'string') throw missing();
       // 长聊天先取最近一页，避免把完整的执行记录、图片等一次送入管道。
       // 只有明确不支持分页的 CLI 才使用旧的读取方式，写入权申请始终只做一次。
       let turns;
@@ -254,14 +320,26 @@ export class CliRuntime extends EventEmitter {
         const page = await server.call('thread/turns/list',{threadId:id,itemsView:'full',sortDirection:'desc',limit:30});
         if (!Array.isArray(page.data)) throw bad();
         turns = page.data.reverse();
-      } catch (error) { if (error?.code !== 'CLI_METHOD_UNAVAILABLE') throw error; }
-      // 预取只读历史。只有正式订阅才向原会话请求写入权，占用时不回退到新建。
-      if (!readOnly && data[0].status?.type === 'active') throw new BridgeError('THREAD_IN_USE','当前聊天正在执行，请稍后再连接');
-      const result = readOnly ? await server.call('thread/read',{threadId:id,includeTurns:!turns}) :
-        await server.call('thread/resume',{threadId:id,...(turns ? {excludeTurns:true} : {})},true);
+      } catch (error) { if (!['CLI_METHOD_UNAVAILABLE','THREAD_IN_USE'].includes(error?.code)) throw error; turns = null; }
+      // 正式打开遇到写入者时保留原编号，预取仍只读一次。
+      let result;
+      if (readOnly) result = await server.call('thread/read',{threadId:id,includeTurns:!turns});
+      else if (data[0].status?.type === 'active') result = await this.readProgress(server,data[0],turns);
+      else {
+        try { result = await server.call('thread/resume',{threadId:id,...(turns ? {excludeTurns:true} : {})},true); }
+        catch (e) {
+          if (e?.code !== 'THREAD_IN_USE') throw e;
+          result = await this.readProgress(server,data[0],turns);
+        }
+      }
       if (server.closed || result?.thread?.id !== id || key(result.thread.cwd) !== key(data[0].cwd)) throw changed();
       if (turns && !result.thread.turns?.length) result.thread.turns = turns;
       if (readOnly) return new CliConversation(server,result,()=>{});
+      if (result.observing) {
+        const session = new CliConversation(server,result,()=>{});
+        this.sessions.set(id,session);
+        return session;
+      }
       result.supportsImages = await this.projects.supportsImages(result.model);
       return this.register(result);
     };
@@ -307,10 +385,13 @@ export class CliRuntime extends EventEmitter {
     if (method === 'thread.history' || method === 'thread.watch') {
       if (p.executionMessageId || p.view && p.view !== 'prefetch' || p.page) throw unsupported();
       const session = await this.open(p.threadId,method === 'thread.history');
-      if (method === 'thread.watch') session.devices.add(deviceId);
+      if (method === 'thread.watch') {
+        session.devices.add(deviceId);
+        if (session.observing) this.follow(session);
+      }
       const snapshot = session.snapshot();
-      if (method === 'thread.history') { snapshot.readOnly = true; snapshot.approvals = []; }
-      return {snapshot,epoch:this.journal.epoch,seq:this.journal.latestSeq(),...(p.activate ? {cliActivated:true} : {})};
+      if (method === 'thread.history') { snapshot.readOnly = true; snapshot.liveReadOnly = false; snapshot.approvals = []; }
+      return {snapshot,epoch:this.journal.epoch,seq:this.journal.latestSeq(),...(p.activate && !session.observing && method === 'thread.watch' ? {cliActivated:true} : {})};
     }
     const session = this.sessions.get(p.threadId);
     if (method === 'thread.unwatch') {
@@ -328,6 +409,7 @@ export class CliRuntime extends EventEmitter {
     return this.journal.execute(deviceId,requestId,method,params,async () => {
       if (method === 'thread.create') return this.create(message);
       if (!session?.devices.has(deviceId)) throw missing();
+      if (session.observing) throw new BridgeError('THREAD_IN_USE','正在只读查看电脑端的聊天');
       return session.operate(method,p,requestId,firstMessageGuard);
     });
   }

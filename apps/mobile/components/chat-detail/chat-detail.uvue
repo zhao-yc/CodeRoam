@@ -154,7 +154,11 @@
     <view v-if="composerMenu.length > 0" class="composer-dismiss" @click="closeComposerMenu"></view>
     <view id="composer-dock" class="composer-dock" :class="{ 'composer-menu-open': composerMenu.length > 0 }">
       <goal-card :goal="connection.snapshot?.goal ?? null" :revision="connection.snapshot?.goalRevision ?? 'none'" :disabled="!canWrite || !goalHostOnline || connection.snapshot?.supportsGoalControl != true" :busy="goalBusy" :pending-action="pendingAction" :unavailable-reason="goalUnavailableReason" :open-request="goalOpenRequest" :close-request="goalCloseRequest" :reset-key="pageHostId + ':' + pageThreadId" :content-height="goalContentHeight" @operate="operateGoal" @expanded="goalExpansion" @keyboard="goalKeyboard" />
-      <message-composer :instance-id="composerInstanceId" :reset-key="pageHostId + ':' + pageThreadId" :cursor="mentionCursor" :model-label="modelLabel" :service-tier="composerSettings?.serviceTier ?? ''" :layout-width="props.paneWidth"
+      <view v-if="observing" class="connection-notice">
+        <app-icon class="meta-icon" :name="hostIcon" :size="14" tone="muted" />
+        <text class="connection-note">{{ !subscriptionReady || !goalHostOnline || liveConversation?.syncPaused == true ? '只读查看 · 等待电脑同步' : '只读查看 · 自动同步电脑端进度' }}</text>
+      </view>
+      <message-composer v-else :instance-id="composerInstanceId" :reset-key="pageHostId + ':' + pageThreadId" :cursor="mentionCursor" :model-label="modelLabel" :service-tier="composerSettings?.serviceTier ?? ''" :layout-width="props.paneWidth"
         :active="pageVisible" :text="draft" :expanded="composerExpanded" :input-height="composerHeight" :focus="predictionFocus"
         :images="draftImages" :files="draftFiles" :plugins="draftPlugins" :mentions="draftMentions"
         :disabled="queueEditing" :chips-disabled="!canWrite" :images-disabled="busy || imageBusy || connection.pendingCommandId.length > 0" :files-disabled="busy || connection.pendingCommandId.length > 0"
@@ -553,6 +557,7 @@ const hostIcon = computed((): string => computerIcon(connection.computers.find((
 const projectName = computed((): string => conversationProjectName(listProjectName.value, connection.hostId == pageHostId.value && connection.snapshot?.threadId == pageThreadId.value ? connection.snapshot?.cwd ?? '' : previewConversation.value?.cwd ?? ''))
 // 后台历史只用于浏览，写操作须有原桌面的实时所有者和快照。
 const readOnly = computed((): boolean => liveConversation.value?.readOnly == true)
+const observing = computed((): boolean => readOnly.value && liveConversation.value?.liveReadOnly == true)
 const goalContentHeight = computed((): number => Math.max(60, Math.min(200, goalViewportHeight.value - keyboardInset.value - 360)))
 const goalUnavailableReason = computed((): string => !connection.connected || !goalHostOnline.value ? '电脑连接已断开，恢复连接后可操作目标。' : readOnly.value ? '历史浏览期间只能查看目标。' : connection.snapshot?.supportsGoalControl != true ? '更新 Windows 电脑连接服务后可操作目标。' : connection.pendingCommandId.length > 0 && !goalBusy.value ? '操作正在提交，请稍候。' : '')
 const openingTitle = computed((): string => conversationOpeningTitle(connection.snapshot != null, detailError.value, connection.connected))
@@ -566,7 +571,7 @@ const reviewContinueTurnId = computed((): string => reviewContinueTarget(liveCon
 const pendingRetryCommand = computed((): string => connection.pendingCommands.find((entry: PendingCommand): boolean => entry.hostId == pageHostId.value && entry.threadId == pageThreadId.value && entry.method == 'turn.retry')?.id ?? '')
 const retryTurnId = computed((): string => retryTarget(liveConversation.value))
 const canWrite = computed((): boolean => !readOnly.value && !activating.value && subscriptionReady.value && goalHostOnline.value && !busy.value && connection.pendingCommandId.length == 0)
-const canBeginLiveAction = computed((): boolean => !busy.value && connection.pendingCommandId.length == 0)
+const canBeginLiveAction = computed((): boolean => !observing.value && !busy.value && connection.pendingCommandId.length == 0)
 const interactionScope = computed((): string => JSON.stringify([props.target.cacheNamespace, pageHostId.value, pageThreadId.value]))
 const conversationInteractions = computed((): InteractionSubmission[] => interactionSubmissions.filter((entry: InteractionSubmission): boolean => entry.scope == interactionScope.value))
 const interactionInProgress = computed((): boolean => conversationInteractions.value.some((entry: InteractionSubmission): boolean => entry.state == 'sending'))

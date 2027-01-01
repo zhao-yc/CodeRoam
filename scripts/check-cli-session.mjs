@@ -11,6 +11,7 @@ import { WebSocket } from 'ws';
 import { createRelay } from '../apps/relay/server.mjs';
 import { tokenHash } from '../packages/protocol/contracts.mjs';
 import { createInterface } from 'node:readline';
+import { checkObserver } from './cli-observer-check.mjs';
 
 // 只让真实 CLI 连接临时回环模型，既不使用本机账号，也不向公网发送会话。
 const executable = process.argv[2] || process.env.CODEX_CLI_PATH;
@@ -27,12 +28,25 @@ const pictures = [
   'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFElEQVR4nGOoJxEwjGoY1TB8NQAAjTl9EJLDg8QAAAAASUVORK5CYII=',
 ].map(body=>'data:image/png;base64,'+body);
 let received;
+let externalReply;
+async function observeExternal(directory,host) {
+  const pending = Promise.withResolvers();
+  externalReply = pending.resolve;
+  const timer = setTimeout(()=>pending.reject(new Error('回环模型未收到外部请求')),16000);
+  try {
+    await checkObserver({executable,home:directory,cwd,request,event,next,host,modelResponse:()=>pending.promise});
+  } finally {
+    clearTimeout(timer);
+    externalReply = null;
+  }
+}
 const model = http.createServer(async (req,res) => {
   if (req.method !== 'POST' || !req.url.endsWith('/responses')) {res.writeHead(404).end(); return;}
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const last = JSON.parse(Buffer.concat(chunks)).input.findLast(i=>i.role==='user');
   received = last?.content.filter(i=>i.type==='input_image').map(i=>i.image_url);
+  if (externalReply) { externalReply(res); return; }
   const n = ++calls, id = 'resp_' + n;
   res.writeHead(200,{'Content-Type':'text/event-stream'});
   const emit = (type,fields) => res.write('event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n');
@@ -180,11 +194,13 @@ try {
   await request('approval.reply',{threadId,turnId:approval.turnId,approvalId:approval.id,decision:'decline'});
   await event(s=>!s.activeTurnId && !s.approvals.length,'审批后完成');
   console.log('通过：真实 CLI 审批、手机协议拒绝与解决回执');
+  await observeExternal(home);
   await disconnect();
   const other = await connect(true);
   const isolated = await request('threads.list',{},{hostId:other.id,expectedGeneration:other.instanceGeneration});
   assert.equal(isolated.threads.length,0);
   await assert.rejects(request('thread.watch',{threadId},{hostId:other.id,expectedGeneration:other.instanceGeneration}),/THREAD_NOT_FOUND/);
+  await observeExternal(second,{hostId:other.id,expectedGeneration:other.instanceGeneration});
   console.log('通过：父进程断开收尾、双目录实例隔离、拒绝跨实例恢复');
   const list = await request('threads.watch');
   assert.ok(list.threads.some(t=>t.id===threadId),'重启后列表缺少原聊天');

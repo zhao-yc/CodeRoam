@@ -187,6 +187,20 @@ test('按需操作共享在途只读订阅，激活过程中保留聊天正文',
   assert.equal(f.bridge.syncingThread,'');
 });
 
+test('CLI 只读订阅无需激活，可接收进度和结束状态，写请求不会离开手机',async()=>{
+  const f=connectedFixture(),opening=f.bridge.openThread('thread');
+  const snapshot={...previewSnapshot(),connectionBackend:'cli',readOnly:true,liveReadOnly:true,status:'active',activeTurnId:'t'};
+  respond(f,f.sent[0],{snapshot,epoch:'cli',seq:0});
+  await opening;
+  assert.equal(f.connection.subscribedThreadId,'thread');
+  assert.equal(f.connection.snapshot.activeTurnId,'t');
+  await assert.rejects(f.bridge.request('turn.stop',{threadId:'thread',expectedTurnId:'t'},true),/只读查看/);
+  assert.equal(f.sent.length,1);
+  f.bridge.receive(utsObject({type:'event',hostId:'pc',threadId:'thread',epoch:'cli',seq:1,snapshot:{...snapshot,activeTurnId:'',status:'idle'}}));
+  assert.equal(f.connection.snapshot.status,'idle');
+  f.bridge.disconnect();
+});
+
 test('CLI 直接恢复当前聊天可以确认订阅，缺少两种激活回执时仍拒绝切换',async()=>{
   const f=connectedFixture(),opening=f.bridge.openThread('thread');
   respond(f,f.sent[0],{snapshot:previewSnapshot(),epoch:'cli',seq:0,cliActivated:true});

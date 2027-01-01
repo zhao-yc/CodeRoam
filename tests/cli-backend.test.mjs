@@ -55,19 +55,57 @@ function fixture(t,options={}) {
   return hub.refresh().then(()=>({hub,request,root,instances,frames,server:instances[0],threadId:instances[0].thread.id}));
 }
 
-test('CLI 预取只读，恢复拒绝占用和错误归属，不转为新建',async t=>{
+test('CLI 预取只读，已占用时跟随原聊天，拒绝错误归属和写操作',async t=>{
   const {request,server,threadId} = await fixture(t);
   const read = await request('thread.history',{threadId,view:'prefetch'});
   assert.equal(read.snapshot.readOnly,true);
   assert.deepEqual(server.calls.map(c=>c.method),['thread/list','thread/turns/list','thread/read']);
   await assert.rejects(request('thread.watch',{threadId:randomUUID()}),{code:'THREAD_NOT_FOUND'});
   server.busy = true;
-  await assert.rejects(request('thread.watch',{threadId}),{code:'THREAD_IN_USE'});
+  server.thread.turns = [{id:'task',status:'interrupted',startedAt:1,completedAt:null,items:[]}];
+  const {snapshot,cliActivated} = await request('thread.watch',{threadId,activate:true});
+  assert.ok(snapshot.liveReadOnly && snapshot.readOnly && !cliActivated);
+  assert.equal(snapshot.activeTurnId,'task');
+  await assert.rejects(request('turn.stop',{threadId,expectedTurnId:'task'}),{code:'THREAD_IN_USE'});
+  await assert.rejects(request('turn.send',{threadId,text:'不能发送'}),{code:'THREAD_IN_USE'});
+  await assert.rejects(request('approval.reply',{threadId,turnId:'task',approvalId:'test',decision:'decline'}),{code:'THREAD_IN_USE'});
+  await request('thread.unwatch',{threadId});
+  assert.ok(!server.calls.some(c=>['turn/interrupt','turn/start','thread/unsubscribe'].includes(c.method)));
+  server.thread.turns = [];
   assert.equal(server.calls.filter(c=>c.method==='thread/start').length,0);
   server.busy = false;
   const results = await Promise.all([1,2].map(()=>request('thread.watch',{threadId,activate:true})));
   assert.ok(results.every(r=>r.cliActivated && !r.desktopActivated && r.snapshot.connectionBackend==='cli'));
   assert.equal(server.calls.filter(c=>c.method==='thread/resume').length,2);
+});
+
+test('CLI 活动会话无需恢复，更新可见进度，外部停止后消除运行态，离开后停止读取',async t=>{
+  const {request,server,threadId,frames} = await fixture(t);
+  const turn = {id:'task',status:'inProgress',startedAt:1,items:[]};
+  Object.assign(server.thread,{status:{type:'active'},turns:[turn]});
+  const {snapshot} = await request('thread.watch',{threadId,activate:true});
+  assert.equal(snapshot.activeTurnId,'task');
+  assert.equal(snapshot.readOnly,true);
+  assert.equal((await request('thread.history',{threadId})).snapshot.liveReadOnly,false);
+  const changed = async match => {
+    for(let n=0;n<70;n++) {
+      const latest = frames.find(e=>e.snapshot && match(e.snapshot));
+      if (latest) return latest.snapshot;
+      await new Promise(resolve=>setTimeout(resolve,60));
+    }
+    assert.fail('没有收到只读进度变化');
+  };
+  turn.items.push({type:'agentMessage',id:'p',phase:'commentary',text:'测试进度'},
+    {type:'commandExecution',id:'tool',command:'私有参数'});
+  const next = await changed(s=>s.messages.some(m=>m.text==='测试进度'));
+  assert.ok(next.readOnly && next.liveReadOnly && !JSON.stringify(next).includes('私有参数'));
+  Object.assign(turn,{status:'interrupted',completedAt:3});
+  await changed(s=>!s.activeTurnId && s.turns.at(-1)?.status==='interrupted');
+  assert.ok(!server.calls.some(c=>c.method==='thread/resume'));
+  await request('thread.unwatch',{threadId});
+  const calls = server.calls.length;
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  assert.equal(server.calls.length,calls);
 });
 
 test('CLI 首条发送核对权限、订阅和实例，重复编号去重，拒绝越权参数和在途重发',async t=>{

@@ -1,6 +1,7 @@
 mod config;
 mod conversation;
 mod images;
+mod observer;
 mod routes;
 mod settings_cache;
 #[cfg(test)]
@@ -117,7 +118,7 @@ impl Instance {
                         next=rx.recv()=>match next{
                             Some(Input::Disconnected)=>{
                                 self.viewers.clear();
-                                for s in server.sessions.values_mut(){s.devices.clear();}
+                                server.sessions.retain(|_,s|{s.devices.clear();s.observer.is_none()});
                             },
                             Some(Input::Request(r,work))=>{
                                 if rx.is_closed(){server.close().await;return;}
@@ -155,6 +156,7 @@ impl Instance {
     }
 
     async fn flush(&mut self, server: &mut Server) -> Result<()> {
+        self.poll_observer(server).await?;
         let mut idle = vec![];
         for (id, s) in &mut server.sessions {
             if s.devices.is_empty()

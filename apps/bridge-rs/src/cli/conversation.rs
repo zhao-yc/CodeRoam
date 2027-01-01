@@ -6,6 +6,7 @@ use tokio::time::Instant;
 pub(super) struct Conversation {
     pub state: Value,
     pub devices: HashSet<String>,
+    pub observer: Option<observer::Observer>,
     pub busy: Option<PendingWork>,
     pub permissions: Value,
     pub settings: Value,
@@ -107,6 +108,7 @@ impl Conversation {
         let mut session = Self {
             state,
             devices: HashSet::new(),
+            observer: None,
             busy: None,
             permissions: permissions(r),
             settings: settings(r),
@@ -147,6 +149,10 @@ impl Conversation {
         v["latestTurn"] = json!(turns.last());
         v["turns"] = Value::Array(turns);
         v["connectionBackend"] = json!("cli");
+        if let Some(observer) = &self.observer {
+            observer.project(&mut v);
+            return v;
+        }
         v["permissionSettings"] = self.permissions.clone();
         v["executionSettings"] = self.settings.clone();
         v["supportsAttachments"] = json!(false);

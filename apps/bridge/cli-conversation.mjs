@@ -54,6 +54,7 @@ export class CliConversation {
   constructor(server, result, changed) {
     const { thread } = result;
     this.server = server;
+    this.observing = result.observing === true;
     this.changed = changed;
     this.devices = new Set();
     this.supportsImages = result.supportsImages !== false;
@@ -83,13 +84,18 @@ export class CliConversation {
   snapshot() {
     const requests = Array.from(this.pending, ([id, entry]) => ({ id, method:entry.method, params:entry.params }));
     const raw = normalizeConversation({ ...this.state, requests }, RECENT_CONVERSATION_OPTIONS);
-    return recentConversationPage({
+    const snapshot = recentConversationPage({
       connectionBackend:'cli', threadId:raw.threadId, title:raw.title, cwd:raw.cwd, messages:raw.messages, turns:raw.turns,
       status:raw.status, activeTurnId:raw.activeTurnId, approvals:raw.approvals, questionGroups:[],
       updatedAt:raw.updatedAt, latestTurn:raw.latestTurn, activity:raw.activity,
       executionSettings:raw.executionSettings, permissionSettings:this.permissions(),
       notificationState:raw.notificationState, supportsAttachments:false, supportsImages:this.supportsImages,
     });
+    if (this.observing) {
+      Object.assign(snapshot,{readOnly:true,liveReadOnly:true,approvals:[],supportsImages:false});
+      if (this.paused) Object.assign(snapshot,{syncPaused:true,status:'unknown',activeTurnId:''});
+    }
+    return snapshot;
   }
 
   /** 仅对当前订阅返回用户消息里的图片。单张上传预算小于一片，不使用桌面端的文件读取路径。 */
@@ -245,6 +251,7 @@ export class CliConversation {
 
   close() {
     for (const req of this.pending.values()) req.finish?.(unknown());
+    clearTimeout(this.observerTimer);
     this.pending.clear();
     this.devices.clear();
   }

@@ -152,7 +152,8 @@ impl Server {
         let p = &f["params"];
         let session = p["threadId"]
             .as_str()
-            .and_then(|id| self.sessions.get_mut(id));
+            .and_then(|id| self.sessions.get_mut(id))
+            .filter(|s| s.observer.is_none());
         if !f["id"].is_null() {
             if !session.is_some_and(|s| s.approval(f)) {
                 self.write(

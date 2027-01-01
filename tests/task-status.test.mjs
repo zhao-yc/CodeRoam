@@ -35,6 +35,11 @@ test('任务状态区分运行、等待、空闲与断连，不把未知当空�
   assert.equal(state('active','turn',0,0,false),'offline');
   const snapshot={status:'active',activeTurnId:'turn',approvals:[],questionGroups:[{state:'pending',kind:'async'}]};
   assert.equal(context.conversation(snapshot,true),'running');
+  const live = {...snapshot,readOnly:true,liveReadOnly:true};
+  assert.equal(context.conversation(live,true),'running');
+  assert.equal(context.conversation(live,false),'offline');
+  assert.equal(context.conversation({...live,syncPaused:true},true),'unknown');
+  assert.equal(context.conversation({...live,liveReadOnly:false},true),'unknown');
   snapshot.questionGroups[0].kind='native';assert.equal(context.conversation(snapshot,true),'question');
   snapshot.status='idle';snapshot.activeTurnId='';assert.equal(context.conversation(snapshot,true),'question');
 });

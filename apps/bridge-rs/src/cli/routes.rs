@@ -7,7 +7,7 @@ fn only(v: &Value, allowed: &[&str]) -> bool {
         .is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())))
 }
 
-fn listing() -> Value {
+pub(super) fn listing() -> Value {
     // 手机列表只需索引元数据。逐条扫描历史文件可能超过中转时限，导致同实例的发送和审批也被阻塞。
     json!({
         "sourceKinds":["cli","vscode","appServer","unknown"],
@@ -128,34 +128,10 @@ impl Instance {
         if server.sessions.len() >= 32 {
             return Err(BUSY);
         }
-        let mut query = listing();
-        query["includedThreadIds"] = json!([id]);
-        query["limit"] = json!(1);
-        let page = server.call("thread/list", query).await?;
-        let row = &page["data"][0];
-        if row["id"] != id
-            || !row["cwd"].is_string()
-            || page["data"].as_array().is_none_or(|a| a.len() != 1)
-        {
-            return Err(MISSING);
-        }
-        if !read && row["status"]["type"] == "active" {
-            return Err(IN_USE);
-        }
-        let turns = match server
-            .call(
-                "thread/turns/list",
-                json!({"threadId":id,"itemsView":"full","sortDirection":"desc","limit":30}),
-            )
-            .await
-        {
-            Ok(mut page) => {
-                page["data"].as_array_mut().ok_or(BAD)?.reverse();
-                Some(page["data"].take())
-            }
-            Err(UNSUPPORTED) => None,
-            Err(e) => return Err(e),
-        };
+        let row = server.indexed_thread(id).await?;
+        let turns = server.recent_turns(id, 30).await?;
+        // 对方仍持有写入权时，只订阅已保存的进度。普通预取不创建订阅。
+        let active = row["status"]["type"] == "active";
         let mut result = if read {
             server
                 .call(
@@ -163,12 +139,18 @@ impl Instance {
                     json!({"threadId":id,"includeTurns":turns.is_none()}),
                 )
                 .await?
+        } else if active {
+            return server.observe(row, turns).await;
         } else {
             let mut params = json!({"threadId":id});
             if turns.is_some() {
                 params["excludeTurns"] = json!(true);
             }
-            server.call("thread/resume", params).await?
+            match server.call("thread/resume", params).await {
+                Ok(result) => result,
+                Err(IN_USE) => return server.observe(row, turns).await,
+                Err(e) => return Err(e),
+            }
         };
         if result["thread"]["id"] != id || result["thread"]["cwd"] != row["cwd"] {
             return Err(CHANGED);
@@ -211,7 +193,9 @@ impl Instance {
             }
         };
         let mut snapshot = session.snapshot();
+        let observing = session.observer.is_some();
         if read {
+            snapshot["liveReadOnly"] = json!(false);
             snapshot["readOnly"] = json!(true);
             snapshot["approvals"] = json!([]);
         } else {
@@ -219,7 +203,7 @@ impl Instance {
             session.touched = Instant::now();
         }
         Ok(
-            json!({"snapshot":snapshot,"epoch":self.generation,"seq":self.seq,"cliActivated":!read&&p["activate"]==true}),
+            json!({"snapshot":snapshot,"epoch":self.generation,"seq":self.seq,"cliActivated":!read&&!observing&&p["activate"]==true}),
         )
     }
 
@@ -286,6 +270,10 @@ impl Instance {
             .get_mut(id)
             .filter(|s| s.devices.contains(&r.device_id))
             .ok_or(MISSING)?;
+        // 即使手机伪造了停止、发送或审批请求，也不能干预外部执行者。
+        if session.observer.is_some() {
+            return Err(IN_USE);
+        }
         match r.method.as_str() {
             "turn.send" => {
                 if !only(p, &["threadId", "text", "images", "attachments"])
@@ -387,9 +375,14 @@ impl Instance {
             "thread.create.settings" => self.settings(server, p).await,
             "thread.history" | "thread.watch" => self.watch(server, r).await,
             "thread.unwatch" => {
-                if let Some(s) = server.sessions.get_mut(thread_id(&p["threadId"])?) {
+                let id = thread_id(&p["threadId"])?;
+                if let Some(s) = server.sessions.get_mut(id) {
                     s.devices.remove(&r.device_id);
                     s.touched = Instant::now();
+                    if s.observer.is_some() && s.devices.is_empty() {
+                        // 只读观察从未恢复会话，不能向原执行者发送取消订阅。
+                        server.sessions.remove(id);
+                    }
                 }
                 Ok(json!({"ok":true}))
             }

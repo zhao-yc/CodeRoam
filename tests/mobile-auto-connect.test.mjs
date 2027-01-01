@@ -13,7 +13,7 @@ const flush=()=>new Promise(setImmediate);
 function fixture() {
   const declarations=[
     read('const activating =','const actionsVisible ='),
-    ...page.match(/^const (?:readOnly|canWrite|canBeginLiveAction|subscriptionReady|goalHostOnline|liveConversation) = .+$/gm),
+    ...page.match(/^const (?:readOnly|observing|canWrite|canBeginLiveAction|subscriptionReady|goalHostOnline|liveConversation) = .+$/gm),
     page.match(/^function isCurrentPage\(\).+$/m)[0],
   ].join('\n');
   const methods=read('// 前台意图只属于','// 只标记用户点击')+
@@ -44,6 +44,18 @@ function fixture() {
   return {connection,context,bridge,ui:context.subject,requests,loaders,calls,
     live(){connection.snapshot.readOnly=false;loaders[0].resolve({});}};
 }
+
+test('外部执行者只读订阅不会因编辑、回车或点击而申请接管',async()=>{
+  const t=fixture();
+  t.connection.snapshot.liveReadOnly=true;
+  t.ui.onComposerFocus();
+  t.ui.applyComposerEnter();
+  t.ui.primaryAction();
+  await flush();
+  assert.equal(t.ui.canWrite.value,false);
+  assert.deepEqual(t.requests,[]);
+  assert.ok(!t.calls.includes('发送'));
+});
 
 test('被动浏览继续显示历史，移除提示和手动打开入口；首次编辑只连接一次',async()=>{
   const t=fixture();
