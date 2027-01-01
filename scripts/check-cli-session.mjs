@@ -3,17 +3,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { fork } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
 import { createRelay } from '../apps/relay/server.mjs';
 import { tokenHash } from '../packages/protocol/contracts.mjs';
-import { resolveCli } from '../apps/bridge/cli-app-server.mjs';
+import { createInterface } from 'node:readline';
 
 // 只让真实 CLI 连接临时回环模型，既不使用本机账号，也不向公网发送会话。
-const executable = await resolveCli(process.argv[2]);
+const executable = process.argv[2] || process.env.CODEX_CLI_PATH;
+const backend = path.resolve(process.env.CODEROAM_WORKER_EXE || ('apps/desktop-manager/src-tauri/target/release/coderoam-worker' + (process.platform === 'win32' ? '.exe' : '')));
+assert.ok(fs.statSync(backend).isFile(), '请先编译 Rust 后台程序');
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'coderoam-cli-'));
 const home = path.join(root,'home'), cwd = path.join(root,'workspace');
 fs.mkdirSync(home); fs.mkdirSync(cwd);
@@ -52,7 +54,7 @@ let worker, phone, generation;
 async function disconnect() {
   if (!worker || worker.exitCode !== null) return;
   const exit = once(worker,'exit');
-  worker.disconnect();
+  worker.stdin.end();
   const deadline = setTimeout(()=>worker.kill(),6000);
   try { assert.equal((await exit)[0],0,'桥接必须随父进程断开正常退出'); }
   finally { clearTimeout(deadline); }
@@ -95,8 +97,14 @@ try {
     const file = path.join(root,'bridge.json');
     fs.writeFileSync(file,JSON.stringify(config),{mode:0o600});
     const env = {CODEX_HOME:home};
-    for (const k of ['PATH','SystemRoot','TEMP','TMP','LOCALAPPDATA','USERPROFILE','HOME']) if (process.env[k]) env[k] = process.env[k];
-    worker = fork(new URL('../apps/bridge/cli.mjs',import.meta.url),['--config',file],{cwd,env,windowsHide:true,stdio:['ignore','ignore','ignore','ipc']});
+    for (const k of ['PATH','SystemRoot','TEMP','TMP','LOCALAPPDATA','USERPROFILE','HOME','ProgramFiles','APPDATA']) if (process.env[k]) env[k] = process.env[k];
+    // 模拟桌面父管道，实际运行 Rust 守护和桥接。结束测试时只关闭管道。
+    worker = spawn(backend,['--coderoam-worker','supervisor'],{cwd,env,windowsHide:true,stdio:['pipe','pipe','ignore']});
+    const output=createInterface({input:worker.stdout});
+    const first=once(output,'line');
+    worker.stdin.write(JSON.stringify({type:'hello',version:1,role:'supervisor',paired:{configuration:file,projectRoot:root}})+'\n');
+    const [line]=await Promise.race([first,once(worker,'exit').then(()=>{throw Error('Rust 守护在握手前已退出')})]);
+    assert.equal(JSON.parse(line).type,'ready');
     const online = m=>m.hosts?.filter(h=>h.online && h.instanceGeneration && h.instanceGeneration!==generation);
     const hosts = online(await next(m=>online(m)?.length===(multiInstance?2:1),'实例上线'));
     generation = hosts.find(h=>h.id===hostId).instanceGeneration;
@@ -123,11 +131,13 @@ try {
   for (let i=0;i<100 && calls<2;i++) await delay(30);
   assert.equal(calls,2);
   await request('turn.stop',{threadId,expectedTurnId:active.snapshot.activeTurnId});
-  await event(s=>!s.activeTurnId,'停止');
+  await event(s=>!s.activeTurnId && s.turns.some(t=>t.status==='interrupted'),'停止');
   console.log('通过：停止当前回合');
   frames.length = 0;
   await send('测试审批拒绝');
   const approval = (await event(s=>s.approvals.length===1,'原生审批')).snapshot.approvals[0];
+  assert.match(approval.detail,/coderoam-check/);
+  await assert.rejects(request('approval.reply',{threadId,turnId:approval.turnId,approvalId:'stale',decision:'decline'}),/STALE_APPROVAL/);
   await request('approval.reply',{threadId,turnId:approval.turnId,approvalId:approval.id,decision:'decline'});
   await event(s=>!s.activeTurnId && !s.approvals.length,'审批后完成');
   console.log('通过：真实 CLI 审批、手机协议拒绝与解决回执');

@@ -1,0 +1,133 @@
+use super::*;
+
+/// 只供手工在线验收。使用已有登录和临时只读聊天，不读取历史，不批准工具请求。
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test]
+#[ignore = "需要本机官方 CLI、有效登录及在线模型，默认不消费额度"]
+async fn online_ephemeral_reply() {
+    let home = PathBuf::from(std::env::var_os("CODEX_HOME").expect("需要指定当前 Codex 目录"));
+    let exe = PathBuf::from(std::env::var_os("CODEX_CLI_PATH").expect("需要指定官方 CLI 路径"));
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(&exe, &home).await.unwrap();
+    let response=server.call("thread/start",json!({"cwd":dir.path(),"ephemeral":true,"sandbox":"read-only","approvalPolicy":"on-request"})).await.unwrap();
+    let id = thread_id(&response["thread"]["id"]).unwrap().to_owned();
+    let session = Conversation::new(&response).unwrap();
+    assert!(response["thread"]["ephemeral"] == true && session.permissions["mode"] == "read-only");
+    server.sessions.insert(id.clone(), session);
+    let result=server.call("turn/start",json!({"threadId":id,"input":[{"type":"text","text":"仅回复 CodeRoam_OK，不访问文件、不执行命令、不使用工具。"}]})).await.unwrap();
+    server
+        .sessions
+        .get_mut(&id)
+        .unwrap()
+        .upsert(&result["turn"], false)
+        .unwrap();
+    let mut delta = false;
+    let mut retries = 0;
+    timeout(Duration::from_secs(145), async {
+        while server.sessions[&id].current().is_some() {
+            let f = server.frames.recv().await.unwrap();
+            assert!(f["id"].is_null(), "本次验收不接受工具操作");
+            if f["params"]["threadId"] == id {
+                delta |= f["method"] == "item/agentMessage/delta";
+                if f["method"] == "error" && f["params"]["willRetry"] == true {
+                    retries += 1;
+                }
+            }
+            server.consume(&f).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let snap = server.sessions[&id].snapshot();
+    server.close().await;
+    println!("收到增量 {delta}，重连 {retries} 次");
+    assert!(
+        delta
+            && snap["latestTurn"]["status"] == "completed"
+            && snap["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant"
+                    && m["text"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("CodeRoam_OK")))
+    );
+}
+
+fn fixture() -> Value {
+    json!({"thread":{"id":Uuid::new_v4(),"cwd":"project","turns":[{"id":"t","status":"inProgress","items":[]}]},
+        "sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"on-request","approvalsReviewer":"auto_review"})
+}
+
+#[test]
+fn restricted_permissions_preserve_reviewer() {
+    let mut r = fixture();
+    let preset = Conversation::new(&r).unwrap().permissions;
+    assert_eq!(preset["mode"], "read-only");
+    r["approvalsReviewer"] = json!("user");
+    assert_ne!(
+        preset["revision"],
+        Conversation::new(&r).unwrap().permissions["revision"]
+    );
+    for (key, value) in [
+        ("sandbox", json!({"type":"dangerFullAccess"})),
+        ("sandbox", json!({"type":"readOnly","networkAccess":true})),
+        ("approvalPolicy", json!("never")),
+        ("approvalsReviewer", json!("unknown")),
+        ("activePermissionProfile", json!({"id":":workspace"})),
+    ] {
+        let mut r = fixture();
+        r[key] = value;
+        assert_eq!(Conversation::new(&r).unwrap().permissions["mode"], "custom");
+    }
+}
+
+#[test]
+fn terminal_notification_does_not_reopen_or_expose_output() {
+    let mut c = Conversation::new(&fixture()).unwrap();
+    c.notify(
+        "item/agentMessage/delta",
+        &json!({"turnId":"t","itemId":"i","delta":"部分回复"}),
+    )
+    .unwrap();
+    c.notify("turn/completed",&json!({"turn":{"id":"t","status":"interrupted","items":[{"type":"commandExecution","id":"cmd","text":"私有输出"}]}})).unwrap();
+    c.upsert(&json!({"id":"t","status":"inProgress","items":[]}), false)
+        .unwrap();
+    let v = c.snapshot();
+    assert_eq!(v["messages"][0]["text"], "部分回复");
+    assert_eq!(v["turns"][0]["status"], "interrupted");
+    assert_eq!(v["activeTurnId"], "");
+    assert!(!v.to_string().contains("私有输出"));
+}
+
+#[test]
+fn approvals_are_bound_to_current_turn_and_original_request() {
+    let mut c = Conversation::new(&fixture()).unwrap();
+    let mut f = json!({"id":7,"method":"item/commandExecution/requestApproval","params":{"turnId":"stale","command":"echo ok","availableDecisions":["accept","cancel"]}});
+    assert!(!c.approval(&f));
+    f["params"]["turnId"] = json!("t");
+    f["params"]["grantRoot"] = json!("project");
+    assert!(!c.approval(&f));
+    f["params"]["grantRoot"] = Value::Null;
+    assert!(c.approval(&f));
+    assert!(!c.approval(&f));
+    let card = &c.snapshot()["approvals"][0];
+    assert_ne!(card["id"], "7");
+    assert!(card["detail"].as_str().unwrap().contains("echo ok"));
+    c.notify("serverRequest/resolved", &json!({"requestId":"7"}))
+        .unwrap();
+    assert_eq!(c.approvals.len(), 1);
+    c.notify("serverRequest/resolved", &json!({"requestId":7}))
+        .unwrap();
+    assert!(c.approvals.is_empty());
+}
+
+#[test]
+fn duplicate_home_rejected_only_when_enabled() {
+    let home = std::env::current_dir().unwrap();
+    let mut cfg:PairedConfig=serde_json::from_value(json!({"relayUrl":"ws://127.0.0.1","hostId":"test","token":"fixture","cliHomes":[home],"multiInstance":false})).unwrap();
+    assert_eq!(config::homes(&cfg, &home).unwrap().len(), 1);
+    cfg.multi_instance = Some(true);
+    assert!(config::homes(&cfg, &home).is_err());
+}

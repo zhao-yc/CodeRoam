@@ -1,0 +1,435 @@
+use super::*;
+use crate::journal::{CommandError, CommandPermit, PriorResult, Reservation};
+use tokio::time::Instant;
+
+fn only(v: &Value, allowed: &[&str]) -> bool {
+    v.as_object()
+        .is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())))
+}
+
+fn listing() -> Value {
+    json!({"sourceKinds":["cli","vscode","appServer","unknown"],"currentAccountOnly":true,"modelProviders":[],"sortKey":"updated_at"})
+}
+
+impl Instance {
+    pub(super) async fn list(&mut self, server: &mut Server, p: &Value) -> Result<Value> {
+        let offset = p["offset"].as_u64().unwrap_or(0).min(10000) as usize;
+        let limit = p["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+        let mut query = listing();
+        let archived = p["archived"] == true;
+        query["archived"] = json!(archived);
+        query["limit"] = json!(100);
+        let mut rows = HashMap::new();
+        if let Some(term) = p["search"].as_str().filter(|s| !s.is_empty()) {
+            query["searchTerm"] = json!(term);
+        } else if !archived {
+            for (id, s) in &server.sessions {
+                rows.insert(id.clone(),json!({"id":id,"title":s.state["title"],"cwd":s.state["cwd"],"updatedAt":s.state["updatedAt"]}));
+            }
+        }
+        for _ in 0..=100 {
+            let page = server.call("thread/list", query.clone()).await?;
+            let data = page["data"].as_array().ok_or(BAD)?;
+            for row in data {
+                if let Ok(summary) = conversation::summary(row) {
+                    rows.insert(row["id"].as_str().unwrap().to_owned(), summary);
+                }
+            }
+            if data.is_empty()
+                || rows.len() >= offset + limit
+                || !page["nextCursor"].is_string()
+                || page["nextCursor"] == query["cursor"]
+            {
+                break;
+            }
+            query["cursor"] = page["nextCursor"].clone();
+        }
+        let mut items = rows.into_values().collect::<Vec<_>>();
+        items.sort_by_key(|row| {
+            std::cmp::Reverse((row["updatedAt"].as_u64(), row["id"].to_string()))
+        });
+        let mut threads = items
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        for row in &mut threads {
+            if let Some(s) = row["id"].as_str().and_then(|key| server.sessions.get(key)) {
+                row["activeTurnId"] = json!(s.current().unwrap_or(""));
+                row["status"] = json!(if s.current().is_some() {
+                    "active"
+                } else {
+                    "idle"
+                });
+                row["approvalCount"] = json!(s.approvals.len());
+            }
+        }
+        self.revision += 1;
+        Ok(json!({"threads":threads,"revision":self.revision,"catchup":true,"archived":archived}))
+    }
+
+    fn project(&self, p: &Value) -> Result<String> {
+        let id = identifier(&p["projectId"]).ok_or(BAD)?;
+        let list = config::projects(&self.home, self.roots.as_deref())?;
+        list["projects"]
+            .as_array()
+            .and_then(|items| items.iter().find(|v| v["id"] == id))
+            .and_then(|v| v["cwd"].as_str())
+            .map(str::to_owned)
+            .ok_or(error("PROJECT_NOT_FOUND", "未找到所选的本机项目"))
+    }
+
+    async fn settings(&mut self, server: &mut Server, p: &Value) -> Result<Value> {
+        let cwd = self.project(p)?;
+        let value = server
+            .call("config/read", json!({"cwd":cwd,"includeLayers":false}))
+            .await?;
+        let cfg = &value["config"];
+        let mut model = cfg["model"].clone();
+        let mut effort = cfg["model_reasoning_effort"].clone();
+        if !model.is_string() || !effort.is_string() {
+            let data = server.call("model/list", json!({})).await?;
+            if let Some(row) = data["data"].as_array().and_then(|a| {
+                a.iter().find(|m| {
+                    if model.is_string() {
+                        m["model"] == model
+                    } else {
+                        m["isDefault"] == true
+                    }
+                })
+            }) {
+                model = row["model"].clone();
+                if !effort.is_string() {
+                    effort = row["defaultReasoningEffort"].clone();
+                }
+            }
+        }
+        Ok(
+            json!({"settings":{"model":model,"effort":effort,"serviceTier":cfg["service_tier"],"mode":"default"},"models":[]}),
+        )
+    }
+
+    /// 先核对账号和项目归属。预取仅访问历史，正式订阅才申请恢复同一条聊天。
+    async fn open(&mut self, server: &mut Server, id: &str, read: bool) -> Result<Conversation> {
+        if server.sessions.len() >= 32 {
+            return Err(BUSY);
+        }
+        let mut query = listing();
+        query["includedThreadIds"] = json!([id]);
+        query["limit"] = json!(1);
+        let page = server.call("thread/list", query).await?;
+        let row = &page["data"][0];
+        if row["id"] != id
+            || !row["cwd"].is_string()
+            || page["data"].as_array().is_none_or(|a| a.len() != 1)
+        {
+            return Err(MISSING);
+        }
+        if !read && row["status"]["type"] == "active" {
+            return Err(IN_USE);
+        }
+        let turns = match server
+            .call(
+                "thread/turns/list",
+                json!({"threadId":id,"itemsView":"full","sortDirection":"desc","limit":30}),
+            )
+            .await
+        {
+            Ok(mut page) => {
+                page["data"].as_array_mut().ok_or(BAD)?.reverse();
+                Some(page["data"].take())
+            }
+            Err(UNSUPPORTED) => None,
+            Err(e) => return Err(e),
+        };
+        let mut result = if read {
+            server
+                .call(
+                    "thread/read",
+                    json!({"threadId":id,"includeTurns":turns.is_none()}),
+                )
+                .await?
+        } else {
+            let mut params = json!({"threadId":id});
+            if turns.is_some() {
+                params["excludeTurns"] = json!(true);
+            }
+            server.call("thread/resume", params).await?
+        };
+        if result["thread"]["id"] != id || result["thread"]["cwd"] != row["cwd"] {
+            return Err(CHANGED);
+        }
+        if let Some(turns) = turns {
+            if result["thread"]["turns"]
+                .as_array()
+                .is_none_or(|a| a.is_empty())
+            {
+                result["thread"]["turns"] = turns;
+            }
+        }
+        Conversation::new(&result)
+    }
+
+    async fn watch(&mut self, server: &mut Server, r: &RelayRequest) -> Result<Value> {
+        let p = &r.params;
+        if p.get("executionMessageId").is_some()
+            || (!p["view"].is_null() && p["view"] != "prefetch")
+            || p.get("page").is_some()
+        {
+            return Err(UNSUPPORTED);
+        }
+        let id = thread_id(&p["threadId"])?;
+        let read = r.method == "thread.history";
+        let mut temporary;
+        let session = if let Some(s) = server.sessions.get_mut(id) {
+            s
+        } else {
+            let s = self.open(server, id, read).await?;
+            if read {
+                temporary = s;
+                &mut temporary
+            } else {
+                server.sessions.entry(id.into()).or_insert(s)
+            }
+        };
+        let mut snapshot = session.snapshot();
+        if read {
+            snapshot["readOnly"] = json!(true);
+            snapshot["approvals"] = json!([]);
+        } else {
+            session.devices.insert(r.device_id.clone());
+            session.touched = Instant::now();
+        }
+        Ok(
+            json!({"snapshot":snapshot,"epoch":self.generation,"seq":self.seq,"cliActivated":!read&&p["activate"]==true}),
+        )
+    }
+
+    async fn create(
+        &mut self,
+        server: &mut Server,
+        p: &Value,
+        permit: &CommandPermit,
+    ) -> Result<Value> {
+        if !only(p, &["projectId", "title"])
+            || p.get("title").is_some_and(|v| {
+                !v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 80)
+            })
+        {
+            return Err(BAD);
+        }
+        if server.sessions.len() >= 32 {
+            return Err(BUSY);
+        }
+        let cwd = self.project(p)?;
+        let r = server.call("thread/start", json!({"cwd":cwd})).await?;
+        let id = thread_id(&r["thread"]["id"]).map_err(|_| UNKNOWN)?;
+        let result = json!({"threadId":id});
+        self.journal
+            .checkpoint(permit, result.clone())
+            .map_err(|_| UNKNOWN)?;
+        if server.sessions.contains_key(id)
+            || !r["thread"]["cwd"]
+                .as_str()
+                .is_some_and(|s| config::same(Path::new(s), Path::new(&cwd)))
+        {
+            return Err(UNKNOWN);
+        }
+        let mut session = Conversation::new(&r).map_err(|_| UNKNOWN)?;
+        session.needs_guard = true;
+        server.sessions.insert(id.to_owned(), session);
+        if let Some(title) = p["title"].as_str() {
+            server
+                .call("thread/name/set", json!({"threadId":id,"name":title}))
+                .await
+                .map_err(|_| UNKNOWN)?;
+            server.sessions.get_mut(id).unwrap().state["title"] = json!(title);
+        }
+        self.refresh = true;
+        Ok(result)
+    }
+
+    async fn write(
+        &mut self,
+        server: &mut Server,
+        r: &RelayRequest,
+        permit: &CommandPermit,
+        work: PendingWork,
+    ) -> Result<Value> {
+        let p = &r.params;
+        if r.method == "thread.create" {
+            return self.create(server, p, permit).await;
+        }
+        let id = thread_id(&p["threadId"])?;
+        let session = server
+            .sessions
+            .get_mut(id)
+            .filter(|s| s.devices.contains(&r.device_id))
+            .ok_or(MISSING)?;
+        match r.method.as_str() {
+            "turn.send" => {
+                if !only(p, &["threadId", "text", "images", "attachments"])
+                    || ["images", "attachments"].iter().any(|k| {
+                        p.get(k)
+                            .is_some_and(|v| !v.as_array().is_some_and(|a| a.is_empty()))
+                    })
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let text = p["text"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 32000)
+                    .ok_or(BAD)?;
+                if session.busy.is_some()
+                    || session.current().is_some()
+                    || !session.approvals.is_empty()
+                {
+                    return Err(IN_USE);
+                }
+                if !matches!(
+                    session.permissions["mode"].as_str(),
+                    Some("default" | "auto-review" | "read-only")
+                ) {
+                    return Err(error(
+                        "PERMISSIONS_UNAVAILABLE",
+                        "无法核实受限权限，已保留输入",
+                    ));
+                }
+                if session.needs_guard || r.first_message_guard.is_some() {
+                    let guard = r.first_message_guard.as_ref().ok_or(BAD)?;
+                    if !only(guard, &["permissionRevision", "confirmedFullAccess"])
+                        || !guard["confirmedFullAccess"].is_boolean()
+                        || guard["permissionRevision"] != session.permissions["revision"]
+                    {
+                        return Err(error("PERMISSIONS_CHANGED", "电脑权限已变化，请重新确认"));
+                    }
+                }
+                let response=server.call("turn/start",json!({"threadId":id,"clientUserMessageId":r.request_id,"input":[{"type":"text","text":text}]})).await?;
+                let session = server.sessions.get_mut(id).ok_or(UNKNOWN)?;
+                session
+                    .upsert(&response["turn"], false)
+                    .map_err(|_| UNKNOWN)?;
+                session.needs_guard = false;
+                if session.current().is_some() {
+                    session.busy = Some(work);
+                }
+            }
+            "turn.stop" => {
+                if !only(p, &["threadId", "expectedTurnId"])
+                    || session.current().is_none()
+                    || session.current() != p["expectedTurnId"].as_str()
+                {
+                    return Err(error("STALE_TURN", "当前回合已经变化"));
+                }
+                server
+                    .call(
+                        "turn/interrupt",
+                        json!({"threadId":id,"turnId":p["expectedTurnId"]}),
+                    )
+                    .await?;
+            }
+            "approval.reply" if only(p, &["threadId", "turnId", "approvalId", "decision"]) => {
+                server.approve(id, p).await?
+            }
+            _ => return Err(UNSUPPORTED),
+        }
+        self.refresh = true;
+        Ok(json!({"ok":true,"commandId":r.request_id}))
+    }
+
+    pub(super) async fn handle(
+        &mut self,
+        server: &mut Server,
+        r: &RelayRequest,
+        work: PendingWork,
+    ) -> Result<Value> {
+        let p = &r.params;
+        if r.first_message_guard.is_some() && r.method != "turn.send" {
+            return Err(BAD);
+        }
+        match r.method.as_str() {
+            "ping" => Ok(json!({"ok":true})),
+            "command.status" => self
+                .journal
+                .status(&r.device_id, identifier(&p["commandId"]).ok_or(BAD)?)
+                .map_err(|_| UNKNOWN),
+            "threads.list" | "threads.watch" => {
+                if r.method == "threads.watch" {
+                    self.viewers.insert(r.device_id.clone());
+                }
+                self.list(server, p).await
+            }
+            "threads.unwatch" => {
+                self.viewers.remove(&r.device_id);
+                Ok(json!({"ok":true}))
+            }
+            "projects.list" => config::projects(&self.home, self.roots.as_deref()),
+            "thread.create.settings" => self.settings(server, p).await,
+            "thread.history" | "thread.watch" => self.watch(server, r).await,
+            "thread.unwatch" => {
+                if let Some(s) = server.sessions.get_mut(thread_id(&p["threadId"])?) {
+                    s.devices.remove(&r.device_id);
+                    s.touched = Instant::now();
+                }
+                Ok(json!({"ok":true}))
+            }
+            "thread.permissions.read" | "thread.settings.read" => {
+                let s = server
+                    .sessions
+                    .get(thread_id(&p["threadId"])?)
+                    .filter(|s| s.devices.contains(&r.device_id))
+                    .ok_or(MISSING)?;
+                if r.method == "thread.permissions.read" {
+                    Ok(s.permissions.clone())
+                } else {
+                    Ok(json!({"settings":s.settings,"models":[]}))
+                }
+            }
+            "thread.create" | "turn.send" | "turn.stop" | "approval.reply" => {
+                if p.get("firstMessageGuard").is_some() {
+                    return Err(BAD);
+                }
+                // 写请求先登记手机、请求编号和参数指纹。即使 CLI 已执行而回执丢失也不能自动重发。
+                let mut params = p.clone();
+                if let Some(guard) = &r.first_message_guard {
+                    params["firstMessageGuard"] = guard.clone();
+                }
+                let permit =
+                    match self
+                        .journal
+                        .reserve(&r.device_id, &r.request_id, &r.method, &params)
+                    {
+                        Ok(Reservation::Proceed(permit)) => permit,
+                        Ok(Reservation::Replay(PriorResult::Success(value))) => return Ok(value),
+                        Ok(Reservation::Replay(PriorResult::Failed(e))) => {
+                            return Err(if e.outcome_unknown {
+                                UNKNOWN
+                            } else {
+                                error("CLI_REJECTED", "此操作先前已被拒绝")
+                            });
+                        }
+                        Err(e) => return Err(error(e.code(), "无法确认请求编号和上次操作结果")),
+                    };
+                let result = self
+                    .write(server, r, &permit, work)
+                    .await
+                    .map_err(|e| if e == LOST { UNKNOWN } else { e });
+                match &result {
+                    Ok(value) => self.journal.complete(permit, value.clone()),
+                    Err(e) => self.journal.fail(
+                        permit,
+                        CommandError {
+                            code: e.code.into(),
+                            message: e.message.into(),
+                            outcome_unknown: *e == UNKNOWN,
+                        },
+                    ),
+                }
+                .map_err(|_| UNKNOWN)?;
+                result
+            }
+            _ => Err(UNSUPPORTED),
+        }
+    }
+}

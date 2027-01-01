@@ -55,13 +55,17 @@ function Start-Tunnel {
 }
 function Invoke-DesktopManager([string[]]$Arguments) {
   $manager=Join-Path $projectRoot 'apps/desktop-manager'
-  $electron=Join-Path $manager 'node_modules/electron/dist/electron.exe'
-  if(!(Test-Path -LiteralPath $electron)){throw '请先安装桌面管理客户端依赖'}
+  $binary=Resolve-LocalPath 'tauriDesktop' (Join-Path $manager 'src-tauri/target/release/coderoam-desktop.exe')
+  if(!(Test-Path -LiteralPath $binary)){throw '请先构建 Tauri 管理客户端'}
   $previous=$env:CODEX_MOBILE_MANAGER_USER_DATA
   try {
     # 开发托盘使用独立偏好目录，启动和退出命令不会控制日常安装。
     $env:CODEX_MOBILE_MANAGER_USER_DATA=Join-Path $runtimeDirectory 'desktop-manager'
-    Start-Process -FilePath $electron -ArgumentList (@(('"'+$manager+'"'))+$Arguments) -WorkingDirectory $projectRoot
+    $argumentsWithProfile=$Arguments+@('--manager-directory',('"'+$env:CODEX_MOBILE_MANAGER_USER_DATA+'"'))
+    $child=Start-Process -FilePath $binary -ArgumentList $argumentsWithProfile -WorkingDirectory $projectRoot -PassThru
+    if($Arguments -notcontains '--quit' -and !$child.WaitForExit(800)){
+      Save-ManagedProcess 'bridge' $child.Id $env:CODEX_MOBILE_MANAGER_USER_DATA
+    }
   } finally {
     $env:CODEX_MOBILE_MANAGER_USER_DATA=$previous
   }
@@ -69,8 +73,10 @@ function Invoke-DesktopManager([string[]]$Arguments) {
 function Start-Bridge {
   if(!(Test-Path -LiteralPath $bridgeConfig)){throw '请先执行 npm run provision 并完成凭据备份'}
   if((Get-Content -LiteralPath $bridgeConfig -Raw -Encoding UTF8 | ConvertFrom-Json).relayUrl -like 'ws://127.0.0.1:*'){Start-Tunnel}
-  & npm run desktop:build
-  if($LASTEXITCODE -ne 0){throw '桌面管理客户端构建失败'}
+  if(!(Resolve-LocalPath 'tauriDesktop' '') -and $null -eq (Get-ManagedProcess 'bridge')){
+    & npm run desktop:build
+    if($LASTEXITCODE -ne 0){throw '桌面管理客户端构建失败'}
+  }
   Invoke-DesktopManager @('--bridge-config',('"'+$bridgeConfig+'"'),'--bridge-working-directory',('"'+$bridgeWorkingDirectory+'"'),'--run-directory',('"'+$runtimeDirectory+'"'))
   Write-Output 'CodeRoam 开发托盘已请求启动，可从托盘打开管理窗口查看连接状态。'
 }
@@ -83,7 +89,7 @@ function Start-Mobile {
   if($LASTEXITCODE -ne 0){throw 'HBuilderX 手机界面预览启动失败'}
 }
 function Stop-Managed {
-  Invoke-DesktopManager @('--quit')
+  if($null -ne (Get-ManagedProcess 'bridge')){Invoke-DesktopManager @('--quit')}
   for($attempt=0;$attempt -lt 20;$attempt++){
     if($null -eq (Get-ManagedProcess 'bridge')){break}
     Start-Sleep -Milliseconds 500

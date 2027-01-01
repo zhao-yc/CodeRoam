@@ -23,6 +23,9 @@ coverage/
 apps/desktop-manager/dist/
 apps/desktop-manager/out/
 apps/desktop-manager/.runtime/
+/apps/bridge-rs/target/
+/apps/desktop-manager/src-tauri/target/
+/apps/desktop-manager/src-tauri/gen/
 
 # 私有资料与本地产物
 .private/

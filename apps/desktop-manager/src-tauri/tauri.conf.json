@@ -1,0 +1,20 @@
+{
+  "productName": "CodeRoam Manager",
+  "version": "0.1.0",
+  "identifier": "com.codexmobile.manager",
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../electron/tray.png", "../electron/icon.ico"]
+  }
+}

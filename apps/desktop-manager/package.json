@@ -10,10 +10,10 @@
   "engines": { "node": ">=24.0.0" },
   "scripts": {
     "build": "vite build",
-    "start": "npm run build && electron .",
-    "pack:win": "npm run build && node scripts/prepare-runtime.mjs && electron-builder --win --x64 --dir",
-    "pack:mac": "npm run build && node scripts/prepare-runtime.mjs && electron-builder --mac --dir",
-    "dist:win": "npm run build && node scripts/prepare-runtime.mjs && electron-builder --win zip --x64"
+    "start": "node ../../scripts/tauri-desktop.mjs start",
+    "pack:win": "node ../../scripts/tauri-desktop.mjs win32",
+    "pack:mac": "node ../../scripts/tauri-desktop.mjs darwin",
+    "dist:win": "node ../../scripts/tauri-desktop.mjs win32"
   },
   "dependencies": { "vue": "3.5.44" },
   "devDependencies": {

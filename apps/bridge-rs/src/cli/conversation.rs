@@ -1,0 +1,306 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use tokio::time::Instant;
+
+pub(super) struct Conversation {
+    pub state: Value,
+    pub devices: HashSet<String>,
+    pub busy: Option<PendingWork>,
+    pub permissions: Value,
+    pub settings: Value,
+    pub needs_guard: bool,
+    pub dirty: bool,
+    pub touched: Instant,
+    pub approvals: HashMap<String, Approval>,
+}
+
+pub(super) struct Approval {
+    pub raw: Value,
+    pub turn: String,
+    pub choices: Value,
+    pub sent: bool,
+}
+
+fn permissions(r: &Value) -> Value {
+    let profile = &r["activePermissionProfile"]["id"];
+    let sandbox = &r["sandbox"];
+    let reviewer = &r["approvalsReviewer"];
+    let revision = format!(
+        "{:x}",
+        Sha256::digest(json!([profile, sandbox, r["approvalPolicy"], reviewer]).to_string())
+    );
+    // 只识别已知的受限组合，既不覆盖 CLI 审查人，也不把未知权限降格为默认值。
+    let mut mode = "custom";
+    let auto = reviewer == "auto_review" || reviewer == "guardian_subagent";
+    if r["approvalPolicy"] == "on-request"
+        && (auto || reviewer == "user")
+        && sandbox["networkAccess"] == false
+    {
+        if sandbox["type"] == "readOnly" && (profile.is_null() || profile == ":read-only") {
+            mode = "read-only";
+        }
+        if sandbox["type"] == "workspaceWrite" && (profile.is_null() || profile == ":workspace") {
+            mode = if auto { "auto-review" } else { "default" };
+        }
+    }
+    json!({"mode":mode,"revision":revision})
+}
+
+pub(super) fn summary(thread: &Value) -> Result<Value> {
+    let id = thread_id(&thread["id"])?;
+    let title = thread["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| thread["preview"].as_str())
+        .unwrap_or("新聊天");
+    Ok(
+        json!({"id":id,"title":title.chars().take(180).collect::<String>(),"cwd":thread["cwd"].as_str().ok_or(BAD)?,
+        "updatedAt":thread["updatedAt"].as_u64().unwrap_or(0).saturating_mul(1000)}),
+    )
+}
+
+pub(super) fn settings(r: &Value) -> Value {
+    json!({"mode":"default","model":r["model"],"effort":r["reasoningEffort"],"serviceTier":r["serviceTier"]})
+}
+
+// 只保留文本，不持久化工具输入输出或模型内部帧。
+fn visible(item: &Value) -> Option<Value> {
+    let id = identifier(&item["id"])?;
+    match item["type"].as_str()? {
+        "userMessage" => {
+            let text = item["content"]
+                .as_array()?
+                .iter()
+                .filter(|i| i["type"] == "text")
+                .filter_map(|i| i["text"].as_str())
+                .flat_map(str::chars)
+                .take(32000)
+                .collect::<String>();
+            Some(json!({"id":id,"type":"userMessage","content":text}))
+        }
+        "agentMessage" => Some(
+            json!({"id":id,"type":"agentMessage","text":item["text"].as_str().unwrap_or("").chars().take(120000).collect::<String>(),"phase":item["phase"].as_str()}),
+        ),
+        _ => None,
+    }
+}
+
+fn push_item(items: &mut Vec<Value>, item: Value) {
+    if let Some(row) = items.iter_mut().find(|v| v["id"] == item["id"]) {
+        *row = item;
+    } else {
+        if items.len() >= 100 {
+            items.remove(0);
+        }
+        items.push(item);
+    }
+}
+
+impl Conversation {
+    pub fn new(r: &Value) -> Result<Self> {
+        let mut state = summary(&r["thread"])?;
+        state["turns"] = json!([]);
+        state["requests"] = json!([]);
+        let mut session = Self {
+            state,
+            devices: HashSet::new(),
+            busy: None,
+            permissions: permissions(r),
+            settings: settings(r),
+            needs_guard: false,
+            dirty: false,
+            touched: Instant::now(),
+            approvals: HashMap::new(),
+        };
+        if let Some(turns) = r["thread"]["turns"].as_array() {
+            for t in turns.iter().skip(turns.len().saturating_sub(30)) {
+                session.upsert(t, false)?;
+            }
+        }
+        Ok(session)
+    }
+
+    pub fn current(&self) -> Option<&str> {
+        self.state["turns"]
+            .as_array()?
+            .iter()
+            .rev()
+            .find(|t| t["status"] == "inProgress")?["turnId"]
+            .as_str()
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let mut v = crate::live_session::project(&self.state);
+        // 手机依赖回合状态渲染中断和失败提示；只投影编号和状态，不传原始错误或工具输出。
+        let turns: Vec<_> = self.state["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| json!({"turnId":t["turnId"],"status":t["status"]}))
+            .collect();
+        v["latestTurn"] = json!(turns.last());
+        v["turns"] = Value::Array(turns);
+        v["connectionBackend"] = json!("cli");
+        v["permissionSettings"] = self.permissions.clone();
+        v["executionSettings"] = self.settings.clone();
+        v["supportsAttachments"] = json!(false);
+        v["supportsImages"] = json!(false);
+        v
+    }
+
+    // 开始回执可能迟于增量甚至完成事件，重复开始不能抹去消息或复活已结束的回合。
+    pub fn upsert(&mut self, t: &Value, terminal: bool) -> Result<()> {
+        let id = identifier(&t["id"]).ok_or(BAD)?;
+        let status = t["status"].as_str().ok_or(BAD)?;
+        let turns = self.state["turns"].as_array_mut().ok_or(BAD)?;
+        let row = if let Some(pos) = turns.iter().position(|v| v["turnId"] == id) {
+            if !terminal {
+                return Ok(());
+            }
+            &mut turns[pos]
+        } else {
+            if turns.len() >= 60 {
+                turns.remove(0);
+            }
+            turns.push(json!({"turnId":id,"items":[]}));
+            turns.last_mut().ok_or(BAD)?
+        };
+        row["status"] = json!(status);
+        let items = row["items"].as_array_mut().ok_or(BAD)?;
+        for item in t["items"].as_array().ok_or(BAD)?.iter().filter_map(visible) {
+            push_item(items, item);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn notify(&mut self, method: &str, p: &Value) -> Result<()> {
+        match method {
+            "turn/started" => self.upsert(&p["turn"], false)?,
+            "turn/completed" => {
+                self.upsert(&p["turn"], true)?;
+                let id = &p["turn"]["id"];
+                self.approvals.retain(|_, a| id != &a.turn);
+                self.state["requests"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|r| &r["params"]["turnId"] != id);
+                if self.current().is_none() {
+                    self.busy = None;
+                }
+            }
+            "thread/name/updated" if p["threadName"].is_string() => {
+                self.state["title"] = p["threadName"].clone()
+            }
+            "serverRequest/resolved" => {
+                self.approvals.retain(|_, a| a.raw != p["requestId"]);
+                self.state["requests"].as_array_mut().unwrap().retain(|r| {
+                    r["id"]
+                        .as_str()
+                        .is_some_and(|id| self.approvals.contains_key(id))
+                });
+            }
+            "item/started" | "item/completed" | "item/agentMessage/delta" => {
+                let Some(current) = self.current() else {
+                    return Ok(());
+                };
+                if p["turnId"] != current {
+                    return Ok(());
+                }
+                let turn = self.state["turns"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t["turnId"] == p["turnId"])
+                    .ok_or(BAD)?;
+                let items = turn["items"].as_array_mut().ok_or(BAD)?;
+                if method == "item/agentMessage/delta" {
+                    let id = identifier(&p["itemId"]).ok_or(BAD)?;
+                    let delta = p["delta"].as_str().ok_or(BAD)?;
+                    if let Some(row) = items
+                        .iter_mut()
+                        .find(|i| i["id"] == id && i["type"] == "agentMessage")
+                    {
+                        let Value::String(text) = &mut row["text"] else {
+                            return Err(BAD);
+                        };
+                        if text.len() < 480000 {
+                            text.push_str(delta);
+                        }
+                    } else {
+                        push_item(items, json!({"id":id,"type":"agentMessage","text":delta}));
+                    }
+                } else if let Some(item) = visible(&p["item"]) {
+                    if method == "item/completed" || !items.iter().any(|r| r["id"] == item["id"]) {
+                        push_item(items, item);
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.touched = Instant::now();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// 临时编号只在当前实例、本次连接、本回合有效。永久授权和额外网络权限不投影给手机。
+    pub fn approval(&mut self, frame: &Value) -> bool {
+        let p = &frame["params"];
+        let raw = &frame["id"];
+        let Some(turn) = self.current().map(str::to_owned) else {
+            return false;
+        };
+        let field = match frame["method"].as_str() {
+            Some("item/commandExecution/requestApproval") => "command",
+            Some("item/fileChange/requestApproval") => "reason",
+            _ => return false,
+        };
+        let Some(detail) = p[field]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.chars().count() <= 5900)
+        else {
+            return false;
+        };
+        let choices = &p["availableDecisions"];
+        if (!raw.is_i64() && identifier(raw).is_none())
+            || p["turnId"] != turn
+            || !p["grantRoot"].is_null()
+            || !p["networkApprovalContext"].is_null()
+            || self.approvals.len() >= 16
+            || self.approvals.values().any(|r| r.raw == *raw)
+            || !choices.is_null()
+                && !choices.as_array().is_some_and(|a| {
+                    a.contains(&json!("accept"))
+                        && (a.contains(&json!("decline")) || a.contains(&json!("cancel")))
+                })
+        {
+            return false;
+        }
+        let cancel = choices
+            .as_array()
+            .is_some_and(|a| !a.contains(&json!("decline")));
+        let text = if cancel {
+            format!("拒绝此操作将同时停止本次回合。\n{detail}")
+        } else {
+            detail.to_owned()
+        };
+        let key = Uuid::new_v4().to_string();
+        let entry = json!({"id":key,"method":frame["method"],"params":{"turnId":turn,"cwd":p["cwd"].as_str().or(self.state["cwd"].as_str()),(field):text}});
+        self.state["requests"].as_array_mut().unwrap().push(entry);
+        self.approvals.insert(
+            key,
+            Approval {
+                raw: raw.clone(),
+                turn,
+                choices: choices.clone(),
+                sent: false,
+            },
+        );
+        self.dirty = true;
+        true
+    }
+}

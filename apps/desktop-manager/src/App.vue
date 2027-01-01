@@ -2,11 +2,12 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import Icon from './Icon.vue'
 import brandLogo from '../electron/tray.png'
+import { desktopApi } from './desktop-api'
 import type { ConfigSnapshot, ConfigValues, LogEntry, ManagerContext, RuntimeStatus } from './types'
 
 type Page = 'overview' | 'config' | 'logs' | 'about'
 type ServiceSetting = 'backgroundSyncEnabled' | 'startupEnabled'
-const api = window.desktopManager
+const api = desktopApi()
 const page = ref<Page>('overview')
 const context = ref<ManagerContext | null>(null)
 const status = ref<RuntimeStatus | null>(null)
