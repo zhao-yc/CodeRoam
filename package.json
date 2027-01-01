@@ -14,6 +14,8 @@
     "bridge": "npm run desktop:start --",
     "desktop:build": "npm --prefix apps/desktop-manager run build",
     "desktop:start": "npm --prefix apps/desktop-manager start",
+    "desktop:cli": "node scripts/start-cli-tray.mjs",
+    "check:cli": "node scripts/check-cli-session.mjs",
     "desktop:pack:win": "npm --prefix apps/desktop-manager run pack:win",
     "desktop:pack:mac": "npm --prefix apps/desktop-manager run pack:mac",
     "provision": "node scripts/provision.mjs",

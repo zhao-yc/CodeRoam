@@ -2,7 +2,7 @@
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import sys
 from types import SimpleNamespace
@@ -71,7 +71,22 @@ def read(file, *args, **kwargs):
     return row["activePort"] + "\n/devtools/browser/00000000-0000-4000-8000-000000000001\n"
 
 
-with patch.object(module, "run", system), patch.object(module, "arguments", arguments), patch.object(module, "executable", lambda pid: binary), patch.object(Path, "resolve", lambda self, **kwargs: self), patch.object(Path, "lstat", info), patch.object(Path, "read_text", read):
+class MacPath(PurePosixPath):
+    """合成的 Mac 路径和属主不依赖运行测试的 Windows 主机。"""
+    @classmethod
+    def home(cls):
+        return cls("/synthetic/home")
+
+    def resolve(self, **kwargs):
+        return self
+
+    lstat = info
+    read_text = read
+
+
+with patch.object(module, "run", system), patch.object(module, "arguments", arguments), \
+        patch.object(module, "executable", lambda pid: binary), patch.object(module, "Path", MacPath), \
+        patch.object(os, "getuid", lambda: 501, create=True):
     try:
         print(json.dumps({"rows": module.discover()}))
     except ValueError:

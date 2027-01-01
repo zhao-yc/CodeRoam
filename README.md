@@ -15,6 +15,8 @@
 - Markdown 展示、外部链接、会话名称同步、折叠注释详情及 Windows 桥接服务托管。
 - Electron 电脑管理客户端：查看运行状态、编辑连接与缓存配置、读取生命周期日志和受控重启，详见[桌面管理说明](docs/desktop-manager.md)。
 
+另有可选的 [Codex CLI 连接方式](docs/cli-backend.md)，沿用托盘、配对和中转，支持手机单独操作一条聊天。下文仍以原桌面连接为例。
+
 ## 环境
 
 - Node.js 24，以及已经登录并正在运行的 Codex Windows 或 Mac 桌面客户端。

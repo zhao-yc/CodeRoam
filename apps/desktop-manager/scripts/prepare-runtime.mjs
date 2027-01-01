@@ -18,7 +18,7 @@ for (const file of tracked) {
   const destination = path.join(output, file); fs.mkdirSync(path.dirname(destination), {recursive: true}); fs.copyFileSync(path.join(repository, file), destination);
 }
 // 新增管理模块在首次提交前也参与本机打包；交付时再核对整个源码快照。
-for (const file of fs.readdirSync(path.join(repository, 'apps/bridge')).filter(name => name.startsWith('management-') && name.endsWith('.mjs'))) fs.copyFileSync(path.join(repository, 'apps/bridge', file), path.join(output, 'apps/bridge', file));
+for (const file of fs.readdirSync(path.join(repository, 'apps/bridge')).filter(name => /^(management|cli)-.*\.mjs$/.test(name))) fs.copyFileSync(path.join(repository, 'apps/bridge', file), path.join(output, 'apps/bridge', file));
 fs.copyFileSync(process.execPath, path.join(output, windows ? 'node.exe' : 'node'));
 fs.cpSync(path.join(repository, 'node_modules/ws'), path.join(output, 'node_modules/ws'), {recursive: true});
 fs.copyFileSync(path.join(repository, 'package.json'), path.join(output, 'package.json'));

@@ -11,6 +11,7 @@ import { DesktopGoalController } from './desktop-goals.mjs';
 import { BridgeAgent } from './agent.mjs';
 import { IpcClient, defaultIpcSocketPath } from '../../packages/protocol/ipc-client.mjs';
 import { InstanceHub } from './instance-hub.mjs';
+import { createCliHub } from './cli-runtime.mjs';
 import { WindowsIpcHost } from './windows-ipc-host.mjs';
 import { createRequestDiagnostics } from '../../packages/protocol/request-diagnostics.mjs';
 import { installManagementChild } from './management-child.mjs';
@@ -28,11 +29,15 @@ try {
   const dataPath=path.resolve(config.dataPath??'.local/bridge');fs.mkdirSync(dataPath,{recursive:true});
   const syncSettingFile = path.join(dataPath, 'background-sync.json');
   config.backgroundSyncEnabled = readBackgroundSyncSetting(syncSettingFile);
-  if(['win32','darwin'].includes(process.platform) && config.multiInstance!==false) {
+  const backend=process.env?.CODEROAM_BACKEND ?? config.connectionBackend ?? 'desktop';
+  if(!['cli','desktop'].includes(backend))throw new Error('连接后端配置无效');
+  const cliMode=backend==='cli';
+  if(cliMode && !process.send)throw new Error('请通过 CodeRoam 托盘启动 CLI 连接');
+  if(cliMode || ['win32','darwin'].includes(process.platform) && config.multiInstance!==false) {
     const defaultSocket=defaultIpcSocketPath();
-    const ipcHost=process.platform==='win32'&&(config.ipcSocketPath??defaultSocket)===defaultSocket
+    const ipcHost=!cliMode&&process.platform==='win32'&&(config.ipcSocketPath??defaultSocket)===defaultSocket
       ? new WindowsIpcHost({onState:state=>console.log(state==='ready'?'本机多实例管道已就绪':'等待现有桌面释放本机管道')}) : null;
-    const hub=new InstanceHub({config,dataPath,diagnostics,ipcHost});
+    const hub=cliMode ? createCliHub({config,dataPath,diagnostics}) : new InstanceHub({config,dataPath,diagnostics,ipcHost});
     const managementStatus=()=>{const maintenance={online:0,grace:0,light:0,legacy:0};for(const runtime of hub.runtimes.values()){const mode=runtime.agent.clientPresence?.mode;if(Object.hasOwn(maintenance,mode))maintenance[mode]++;}return {pid:process.pid,version:'0.1.0',connected:hub.socket?.readyState===1&&hub.supported,backgroundSyncEnabled:config.backgroundSyncEnabled,maintenance,instances:[...hub.runtimes.values()].map(({instance})=>({label:instance.label,ready:instance.alive&&instance.ready}))};};
     // 私有运行状态只记录模式计数，方便核验降频，不包含电脑或会话编号。
     const status=connected=>fs.writeFileSync(path.join(dataPath,'runtime-status.json'),JSON.stringify({...managementStatus(),connected,updatedAt:Date.now()}));

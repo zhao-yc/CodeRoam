@@ -158,10 +158,10 @@
         :active="pageVisible" :text="draft" :expanded="composerExpanded" :input-height="composerHeight" :focus="predictionFocus"
         :images="draftImages" :files="draftFiles" :plugins="draftPlugins" :mentions="draftMentions"
         :disabled="queueEditing" :chips-disabled="!canWrite" :images-disabled="busy || imageBusy || connection.pendingCommandId.length > 0" :files-disabled="busy || connection.pendingCommandId.length > 0"
-        :add-disabled="!canBeginLiveAction" :primary-disabled="!primaryAvailable" :primary-pending-label="pendingAction == 'send' ? '正在发送' : pendingAction == 'stop' ? '正在停止任务' : pendingAction == 'retry:composer' ? '正在提交重试' : ''"
+        :add-disabled="!canBeginLiveAction || cliConnection" :primary-disabled="!primaryAvailable" :primary-pending-label="pendingAction == 'send' ? '正在发送' : pendingAction == 'stop' ? '正在停止任务' : pendingAction == 'retry:composer' ? '正在提交重试' : ''"
         :primary-icon="activeTurnId.length > 0 && draft.trim().length == 0 && draftImages.length == 0 && draftFiles.length == 0 && draftMentions.length == 0 ? 'stop' : 'send'"
         :primary-label="activeTurnId.length > 0 && draft.trim().length == 0 && draftImages.length == 0 && draftFiles.length == 0 && draftMentions.length == 0 ? '停止任务' : '发送指令'"
-        :settings-disabled="!canBeginLiveAction || (subscriptionReady && !readOnly && connection.snapshot?.supportsExecutionSettings != true)" :plan-enabled="planEnabled" :plan-disabled="!canWrite || settingsBusy || activeTurnId.length > 0 || connection.snapshot?.status == 'active'"
+        :settings-disabled="!canBeginLiveAction || (subscriptionReady && !readOnly && connection.snapshot?.supportsExecutionSettings != true)" :plan-enabled="planEnabled" :plan-disabled="cliConnection || !canWrite || settingsBusy || activeTurnId.length > 0 || connection.snapshot?.status == 'active'"
         :prediction="composerPlaceholderHidden ? '' : visiblePrediction" :placeholder="composerPlaceholderHidden ? '' : '问问 Codex'"
         :max-content-height="Math.max(144, props.paneHeight - keyboardInset - 300)" :retry-files="true" :retrying-file-ids="retryingFileIds" :retry-disabled="!canBeginLiveAction"
         @input="updateDraft" @focus="onComposerFocus" @blur="onDraftBlur" @linechange="onDraftLineChange" @keyboardheightchange="onKeyboardChange"
@@ -172,7 +172,8 @@
         <template #feedback>
           <text v-if="activating" class="composer-caption">正在连接聊天…</text>
           <text v-if="imageBusy" class="image-processing">正在处理附件…</text>
-          <text v-if="composerExpanded && executionSettingsUnavailable" class="composer-caption">更新电脑连接服务后可选择模型和计划模式</text>
+          <text v-if="composerExpanded && cliConnection" class="composer-caption">CLI 仅支持发送文字，模型和权限沿用电脑设置。</text>
+          <text v-else-if="composerExpanded && executionSettingsUnavailable" class="composer-caption">更新电脑连接服务后可选择模型和计划模式</text>
           <text v-if="composerExpanded && pendingSetting.length > 0 && composerMenu.length == 0" class="composer-caption">{{ pendingSetting }}</text>
           <text v-if="composerExpanded && settingsError.length > 0 && composerMenu.length == 0" class="composer-caption">{{ settingsError }}</text>
         </template>
@@ -340,11 +341,13 @@ const composerSettings = computed((): ExecutionSettings | null => settingsRunnin
 const planEnabled = computed((): boolean => composerSettings.value?.mode == 'plan')
 // 只有当前会话已同步后才能判断能力，初次加载或切换会话时不显示升级提示。
 const executionSettingsUnavailable = computed((): boolean => connection.snapshot != null && connection.snapshot?.threadId == pageThreadId.value && connection.snapshot?.supportsExecutionSettings != true)
+const cliConnection = computed((): boolean => connection.snapshot?.threadId == pageThreadId.value && connection.snapshot?.connectionBackend == 'cli')
 const modelLabel = computed((): string => {
   if (settingsBusy.value) return '正在同步…'
   if (!connection.connected) return '等待连接'
   if (connection.snapshot?.threadId != pageThreadId.value) return '正在加载…'
   if (connection.snapshot?.readOnly == true) return '历史浏览'
+  if (cliConnection.value) return '跟随 CLI'
   if (settings.value == null) return '跟随电脑端'
   const selected = composerSettings.value ?? settings.value!
   const model = models.value.find((item: ModelOption): boolean => item.id == selected.model)

@@ -9,6 +9,7 @@
       <view v-if="props.expanded && (operationBusy || editorError.length > 0 || connection.error.length > 0)" class="editor-feedback"><text v-if="operationBusy" class="editor-note">{{ busy ? progress : '正在同步电脑草稿…' }}</text><text v-else class="editor-error">{{ editorError.length > 0 ? editorError : connection.error }}</text></view>
       <view v-if="props.expanded && (!operationBusy && editorError.length > 0 && !outcomeUnknown && !projectsLoading || reloading)" class="retry-button inline-progress-button"><action-progress :busy="reloading" /><text class="inline-progress-caption" style="font-size: 13px; color: #4546bd;">重新读取</text><button class="inline-progress-hitbox" :disabled="reloading" :aria-label="reloading ? '正在重新读取' : '重新读取'" @click="runDraftRead"></button></view>
       <text v-if="props.expanded && existingDraft?.hasDesktopText == true" class="editor-note">电脑草稿已有内容，请先在电脑处理；手机输入会保留。</text>
+      <text v-if="props.expanded && projectReady && cliConnection" class="editor-note">CLI 仅支持发送文字，模型和权限沿用电脑设置。</text>
       <text v-if="props.expanded && projectReady && !settingsLoading && settings != null && draft.input.images.length > 0 && !modelSupportsImages" class="editor-note">图片已保留，请选择支持图片的模型后发送。</text>
       <text v-if="props.expanded && newConversationMode == 'nativeDraft' && draft.plugins.length > 0" class="editor-note">原生草稿暂不支持插件，请先移除插件后发送；已选插件会保留。</text>
       <text v-if="props.expanded && newConversationMode == 'desktopIpc' && !mentionsAvailable && draft.threadMentions.length > 0" class="editor-note">当前电脑连接方式暂不支持引用聊天，请先移除引用后发送。</text>
@@ -19,14 +20,14 @@
         :active="props.expanded" :text="draft.input.text" :expanded="props.expanded" :input-height="visibleInputHeight" :focus="focused"
         :images="draft.input.images" :files="draft.input.files" :plugins="draft.plugins" :mentions="draft.threadMentions"
         :disabled="busy || !props.expanded" :chips-disabled="busy" :images-disabled="busy" :files-disabled="busy"
-        :add-disabled="busy || imageBusy || !props.expanded" :primary-disabled="!canSend" primary-label="发送并开启新聊天" :primary-pending-label="pendingNewAction == 'send' ? '正在发送' : ''"
-        :settings-disabled="busy || !projectReady || models.length == 0" :plan-enabled="settings?.mode == 'plan'" :plan-disabled="busy || !projectReady"
+        :add-disabled="busy || imageBusy || !props.expanded || cliConnection" :primary-disabled="!canSend" primary-label="发送并开启新聊天" :primary-pending-label="pendingNewAction == 'send' ? '正在发送' : ''"
+        :settings-disabled="busy || !projectReady || models.length == 0" :plan-enabled="settings?.mode == 'plan'" :plan-disabled="busy || !projectReady || cliConnection"
         :content-height="visibleContentHeight" :content-target="contentTarget" :entry-only="true"
         @input="updateText" @focus="onDraftFocus" @blur="focused = false" @linechange="onLineChange" @keyboardheightchange="onKeyboardChange"
         @syncinput="syncComposerText" @submit="send" @primary="send" @add="openOptions('add')" @settings="openOptions('settings')" @toggleplan="composerAction('plan')"
         @expand="expandEditor" @layout="showDraftInput"
         @removeimage="removeImage" @previewimage="previewImage" @removefile="removeFile" @removeplugin="removePlugin" @removemention="removeThreadMention">
-        <template #permissions><permissions-control :pane-left="props.paneLeft" :pane-width="props.paneWidth" :active="props.expanded && projectReady" :project-id="projectId" :selected-mode="draft.choices.permissionMode ?? rememberedPermission" :disabled="operationBusy" @select="selectPermission" /></template>
+        <template #permissions><permissions-control v-if="!cliConnection" :pane-left="props.paneLeft" :pane-width="props.paneWidth" :active="props.expanded && projectReady" :project-id="projectId" :selected-mode="draft.choices.permissionMode ?? rememberedPermission" :disabled="operationBusy" @select="selectPermission" /></template>
       </message-composer>
     </view>
     <view v-if="keyboardInset == 0" class="bottom-safe-area"></view>
@@ -79,6 +80,7 @@ const projectId = ref(''), projects = ref<NewProject[]>([])
 const newConversationMode = ref('')
 const supportsDirectMentions = ref(false)
 const supportsDirectChoices = ref(false)
+const cliConnection = ref(false)
 const pendingNewAction = ref('')
 const reloading = ref(false)
 const projectsLoading = ref(false), settingsLoading = ref(false)
@@ -97,7 +99,7 @@ let projectRequest = 0, settingsRequest = 0
 let alive = true
 let editorRevision = 0, editorLayoutTimer = 0
 const draft = computed((): NewDraft => newDraft(connection.hostId, projectId.value))
-const rememberedPermission = computed((): string => readPermissionPreference(connection.cacheNamespace ?? '', connection.hostId) || 'default')
+const rememberedPermission = computed((): string => cliConnection.value ? 'default' : readPermissionPreference(connection.cacheNamespace ?? '', connection.hostId) || 'default')
 const native = computed(() => nativeDraftState(connection.hostId, projectId.value))
 const direct = computed(() => directNewConversationState(draft.value))
 const existingDraft = computed(() => newConversationMode.value == 'nativeDraft' && native.value.snapshot?.status == 'ready' ? native.value.snapshot : null)
@@ -259,6 +261,7 @@ async function loadProjects() {
     projectsLoading.value = false
     // 旧版能力只可恢复原生草稿。直连创建必须由电脑明确声明。
     const advertisedMode = result.getString('newConversationMode')
+    cliConnection.value = result.getString('connectionBackend') == 'cli'
     let mode = ''
     if (advertisedMode == 'desktopIpc' && generation.length > 0) mode = 'desktopIpc'
     else if (advertisedMode == 'nativeDraft' || advertisedMode == null && result.getBoolean('supportsNativeNewDraft') == true) mode = 'nativeDraft'
@@ -498,7 +501,7 @@ onUnmounted(() => { unbindImagePaste() })
 watch((): string => connection.hostId, (hostId: string, previous: string) => {
   closeNativeDraft(previous, projectId.value)
   if (previous.length == 0 && hostId.length > 0) { const source = newDraft('', ''), target = newDraft(hostId, ''); if (target.input.text.length == 0 && target.input.images.length == 0 && target.input.files.length == 0 && target.plugins.length == 0 && target.threadMentions.length == 0) { target.input.text = source.input.text; target.input.images = source.input.images; target.input.files = source.input.files; target.plugins = source.plugins; target.threadMentions = source.threadMentions; target.threadMentionRevision++; source.threadMentions = [] as SelectedThreadMention[]; source.threadMentionRevision++; source.input.text = ''; source.input.images = [] as DraftImage[]; source.input.files = [] as DraftFile[]; source.plugins = [] as SelectedPlugin[] } }
-  reloading.value = false; projectId.value = ''; projects.value = [] as NewProject[]; projectSettings.value = null; newConversationMode.value = ''
+  cliConnection.value = false; reloading.value = false; projectId.value = ''; projects.value = [] as NewProject[]; projectSettings.value = null; newConversationMode.value = ''
   projectRequest++; settingsRequest++; settingsLoading.value = false; projectsLoading.value = false; closeMenus(); loadProjects()
 })
 watch((): string => connection.connected.toString() + ':' + computerOnline.value.toString() + ':' + computerGeneration.value + ':' + connection.configurationRevision.toString(), (_current: string, _previous: string) => {

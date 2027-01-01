@@ -187,6 +187,19 @@ test('按需操作共享在途只读订阅，激活过程中保留聊天正文',
   assert.equal(f.bridge.syncingThread,'');
 });
 
+test('CLI 直接恢复当前聊天可以确认订阅，缺少两种激活回执时仍拒绝切换',async()=>{
+  const f=connectedFixture(),opening=f.bridge.openThread('thread');
+  respond(f,f.sent[0],{snapshot:previewSnapshot(),epoch:'cli',seq:0,cliActivated:true});
+  await opening;
+  assert.equal(f.connection.subscribedThreadId,'thread');
+  assert.equal(f.connection.snapshot.messages[0].text,'当前正文');
+  assert.equal(f.sent.length,1);
+  const old=connectedFixture(),pending=old.bridge.openThread('thread');
+  respond(old,old.sent[0],{snapshot:previewSnapshot(),epoch:'old',seq:1});
+  await assert.rejects(pending,/同步切换聊天/);
+  assert.equal(old.connection.subscribedThreadId,'');
+});
+
 test('主动打开应用快照后发起新读取，旧成功结算不能清除新读取的同步锁',async()=>{
   const f=connectedFixture(),apply=f.bridge.applySnapshot.bind(f.bridge);
   f.bridge.applySnapshot=(...args)=>{apply(...args);f.bridge.syncingThread='';f.bridge.watch('thread');};

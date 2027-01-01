@@ -31,6 +31,9 @@ test('会话加载期间不误报升级，收到当前会话后恢复真实模�
   assert.equal(state.modelLabel.value, 'example-model high');
   context.connection.snapshot.supportsExecutionSettings = false;
   assert.equal(state.executionSettingsUnavailable.value, true);
+  context.connection.snapshot.connectionBackend = 'cli';
+  assert.equal(state.modelLabel.value, '跟随 CLI');
+  delete context.connection.snapshot.connectionBackend;
   delete context.connection.snapshot.supportsExecutionSettings;
   assert.equal(state.executionSettingsUnavailable.value, true);
   context.connection.snapshot = null; context.connection.connected = false;
