@@ -20,9 +20,19 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(),'coderoam-cli-'));
 const home = path.join(root,'home'), cwd = path.join(root,'workspace');
 fs.mkdirSync(home); fs.mkdirSync(cwd);
 let calls = 0;
+// 三张不同的合成色块。检查模型实际收到的最后一条用户输入，避免只看手机回显而漏掉丢图。
+const pictures = [
+  'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAEElEQVR4nGNgGAWjYBTAAAADEAABPywr7AAAAABJRU5ErkJggg==',
+  'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFElEQVR4nGP4TyJgGNUwqmH4agAAr639H708R/EAAAAASUVORK5CYII=',
+  'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFElEQVR4nGOoJxEwjGoY1TB8NQAAjTl9EJLDg8QAAAAASUVORK5CYII=',
+].map(body=>'data:image/png;base64,'+body);
+let received;
 const model = http.createServer(async (req,res) => {
   if (req.method !== 'POST' || !req.url.endsWith('/responses')) {res.writeHead(404).end(); return;}
-  for await (const _ of req) { /* 不记录模型请求或工具输出。 */ }
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const last = JSON.parse(Buffer.concat(chunks)).input.findLast(i=>i.role==='user');
+  received = last?.content.filter(i=>i.type==='input_image').map(i=>i.image_url);
   const n = ++calls, id = 'resp_' + n;
   res.writeHead(200,{'Content-Type':'text/event-stream'});
   const emit = (type,fields) => res.write('event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n');
@@ -77,6 +87,16 @@ async function request(method,params={},extra={}) {
   return result.result;
 }
 const event = (match,label) => next(m=>m.type==='event' && match(m.snapshot),label);
+async function checkImages(snapshot,text,images,extra={}) {
+  const row = snapshot.messages.find(m=>m.role==='user' && m.text===text && m.imageCount===images.length);
+  assert.ok(row,'消息缺少图片数量或正文不符');
+  assert.ok(!JSON.stringify(snapshot).includes('data:image/'),'快照不得携带图片正文');
+  for (const [imageIndex,source] of images.entries()) {
+    const result = await request('thread.images',{threadId:snapshot.threadId,messageId:row.id,imageIndex,chunkIndex:0},extra);
+    assert.deepEqual(result,{imageCount:images.length,chunkCount:1,data:source});
+  }
+  return row.id;
+}
 try {
   await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve));
   fs.writeFileSync(path.join(home,'config.toml'),[
@@ -123,19 +143,27 @@ try {
   };
   await connect();
   const {projects} = await request('projects.list'), projectId = projects[0].id;
-  assert.equal((await request('thread.create.settings',{projectId})).settings.effort,'medium');
+  const defaults = await request('thread.create.settings',{projectId});
+  assert.equal(defaults.settings.effort,'medium');
+  assert.equal(defaults.models.find(m=>m.id===defaults.settings.model)?.supportsImages,true);
   const {threadId} = await request('thread.create',{projectId,title:'合成聊天'});
   const watched = await request('thread.watch',{threadId,activate:true});
   assert.equal(watched.cliActivated,true);
+  assert.equal(watched.snapshot.supportsImages,true);
+  assert.equal(watched.snapshot.supportsAttachments,false);
+  assert.equal((await request('thread.settings.read',{threadId})).models[0].supportsImages,true);
   const permissions = await request('thread.permissions.read',{threadId});
   assert.equal(permissions.mode,'read-only');
-  const send = text=>request('turn.send',{threadId,text,images:[],attachments:[]},
+  const send = (text,images=[])=>request('turn.send',{threadId,text,images,attachments:[]},
     {firstMessageGuard:{permissionRevision:permissions.revision,confirmedFullAccess:false}});
-  await send('测试流式回复');
+  await assert.rejects(send('无效图片',['https://example.com/a.png']),/BAD_IMAGES/);
+  await send('测试流式回复',pictures);
   await event(s=>s.messages.some(m=>m.text==='合成'),'增量');
-  await event(s=>!s.activeTurnId && s.messages.some(m=>m.text==='合成回复'),'完整回复');
+  const first = await event(s=>!s.activeTurnId && s.messages.some(m=>m.text==='合成回复'),'完整回复');
+  assert.deepEqual(received,pictures);
+  await checkImages(first.snapshot,'测试流式回复',pictures);
   assert.equal(calls,1);
-  console.log('通过：真实 CLI、新建、权限、回环中转、增量与完成事件');
+  console.log('通过：普通启动、真实 CLI、首条图文、三图顺序、预览、权限、回环中转与增量');
   frames.length = 0;
   await send('测试停止');
   const active = await event(s=>s.activeTurnId,'回合开始');
@@ -165,15 +193,32 @@ try {
   const restored = await request('thread.watch',{threadId,activate:true});
   assert.equal(restored.snapshot.threadId,threadId);
   assert.ok(restored.snapshot.messages.some(m=>m.text==='合成回复'));
+  const messageId = await checkImages(restored.snapshot,'测试流式回复',pictures);
+  const secondHost = {hostId:other.id,expectedGeneration:other.instanceGeneration};
+  await assert.rejects(request('thread.images',{threadId,messageId,imageIndex:0,chunkIndex:0},secondHost),/THREAD_NOT_FOUND/);
   frames.length = 0;
-  await send('继续原聊天');
-  await event(s=>!s.activeTurnId && s.messages.some(m=>m.text==='继续原聊天'),'续聊完成');
-  console.log('通过：重启后列出、只读历史、恢复同一聊天并续发');
+  const one = pictures.slice(1,2);
+  await send('',one);
+  const continued = await event(s=>!s.activeTurnId && s.messages.some(m=>m.imageCount===1),'纯图片续聊完成');
+  assert.deepEqual(received,one);
+  await checkImages(continued.snapshot,'',one);
+  await request('thread.unwatch',{threadId});
+  await assert.rejects(request('thread.images',{threadId,messageId,imageIndex:0,chunkIndex:0}),/THREAD_NOT_FOUND/);
+  frames.length = 0;
+  const otherId = (await request('thread.create',{projectId},secondHost)).threadId;
+  const otherView = await request('thread.watch',{threadId:otherId},secondHost);
+  const guard = {permissionRevision:otherView.snapshot.permissionSettings.revision,confirmedFullAccess:false};
+  await request('turn.send',{threadId:otherId,text:'第二实例',images:one},{...secondHost,firstMessageGuard:guard});
+  const otherReply = await event(s=>s.threadId===otherId && !s.activeTurnId && s.messages.some(m=>m.role==='assistant'),'第二实例图文');
+  assert.deepEqual(received,one);
+  await checkImages(otherReply.snapshot,'第二实例',one,secondHost);
+  console.log('通过：多实例重启读回、纯图片续聊、第二实例新建图文，拒绝跨实例及取消订阅后读取');
 } finally {
   phone?.terminate();
   await disconnect();
   await relay.close();
   model.closeAllConnections();
   model.close();
-  fs.rmSync(root,{recursive:true,force:true,maxRetries:4});
+  // Windows 上最后一个实例的 CLI 后台任务可能稍晚释放临时工作目录。
+  await fs.promises.rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:250});
 }

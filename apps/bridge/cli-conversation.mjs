@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { BridgeError, validateTurnInput } from '../../packages/protocol/contracts.mjs';
+import { MAX_IMAGES, validateImages } from '../../packages/protocol/images.mjs';
 import { normalizeConversation } from './conversation.mjs';
 import { recentConversationPage, RECENT_CONVERSATION_OPTIONS } from './conversation-page.mjs';
 import { permissionState } from './permissions.mjs';
@@ -25,7 +26,17 @@ export function cliSummary(thread) {
 function displayItem(item) {
   if (!validId(item?.id)) return null;
   if (item.type === 'userMessage' && Array.isArray(item.content)) {
-    return { id:item.id, type:item.type, content:item.content.filter(v=>v?.type==='text' && typeof v.text==='string').map(v=>({type:'text',text:v.text})) };
+    const content = [];
+    let images = 0;
+    for (const part of item.content) {
+      if (part?.type === 'text' && typeof part.text === 'string') content.push({type:'text',text:part.text});
+      if (part?.type !== 'image' || images >= MAX_IMAGES) continue;
+      // 只保留与上传协议相同的内嵌图片。外链和文件路径不能成为手机预览的读取来源。
+      try { validateImages([part.url]); } catch { continue; }
+      content.push({type:'image',url:part.url});
+      images++;
+    }
+    return { id:item.id, type:item.type, content };
   }
   if (['agentMessage','plan'].includes(item.type)) {
     return { id:item.id, type:item.type, text:typeof item.text==='string'?item.text:'', phase:item.phase };
@@ -45,6 +56,7 @@ export class CliConversation {
     this.server = server;
     this.changed = changed;
     this.devices = new Set();
+    this.supportsImages = result.supportsImages !== false;
     this.pending = new Map();
     this.state = { ...cliSummary(thread), turns:(thread.turns ?? []).slice(-60).map(fromTurn),
       latestThreadSettings:{ model:result.model, effort:result.reasoningEffort, serviceTier:result.serviceTier,
@@ -76,8 +88,20 @@ export class CliConversation {
       status:raw.status, activeTurnId:raw.activeTurnId, approvals:raw.approvals, questionGroups:[],
       updatedAt:raw.updatedAt, latestTurn:raw.latestTurn, activity:raw.activity,
       executionSettings:raw.executionSettings, permissionSettings:this.permissions(),
-      notificationState:raw.notificationState, supportsAttachments:false, supportsImages:false,
+      notificationState:raw.notificationState, supportsAttachments:false, supportsImages:this.supportsImages,
     });
+  }
+
+  /** 仅对当前订阅返回用户消息里的图片。单张上传预算小于一片，不使用桌面端的文件读取路径。 */
+  preview({messageId,imageIndex,chunkIndex}) {
+    const turn = this.state.turns.findLast(t=>t.items.some(i=>i.id===messageId));
+    const item = turn?.items.find(i=>i.id===messageId && i.type==='userMessage');
+    const images = item?.content.filter(part=>part.type==='image').map(part=>part.url);
+    if (!images?.length || imageIndex !== undefined && !images[imageIndex])
+      throw new BridgeError('IMAGE_UNAVAILABLE','当前聊天记录中未找到可预览的图片');
+    if (imageIndex === undefined) return {images};
+    if (chunkIndex !== 0) throw bad();
+    return {imageCount:images.length,chunkCount:1,data:images[imageIndex]};
   }
 
   upsert(turn, terminal = false) {
@@ -187,9 +211,12 @@ export class CliConversation {
         throw new BridgeError('STALE_TURN','当前回合已经变化，请刷新');
       await this.server.call('turn/interrupt', { threadId:p.threadId, turnId:p.expectedTurnId }, true);
     } else if (method === 'turn.send') {
-      if (!only(p,['threadId','text','images','attachments']) || p.images?.length || p.attachments?.length) throw unsupported();
+      if (!only(p,['threadId','text','images','attachments']) ||
+          p.attachments !== undefined && (!Array.isArray(p.attachments) || p.attachments.length)) throw unsupported();
       validateTurnInput(p);
-      if (typeof p.text !== 'string' || !p.text.trim() || p.text.length > 32000) throw bad();
+      const images = validateImages(p.images);
+      if (typeof p.text !== 'string' || (!p.text.trim() && !images.length) || p.text.length > 32000) throw bad();
+      if (images.length && !this.supportsImages) throw new BridgeError('BAD_IMAGES','当前 CLI 模型不支持图片，输入已保留');
       if (this.busy) throw new BridgeError('TURN_ACTIVE','请等待当前回合结束后再发送');
       const permission = this.permissions();
       if (!['default','auto-review','read-only'].includes(permission.mode))
@@ -203,8 +230,10 @@ export class CliConversation {
       }
       this.starting = true;
       try {
+        const input = p.text.trim() ? [{type:'text',text:p.text}] : [];
+        for (const url of images) input.push({type:'image',url});
         const { turn } = await this.server.call('turn/start', {
-          threadId:p.threadId, clientUserMessageId:commandId, input:[{type:'text', text:p.text}],
+          threadId:p.threadId, clientUserMessageId:commandId, input,
         }, true);
         if (!validId(turn?.id) || !Array.isArray(turn.items)) throw unknown();
         this.needsGuard = false;

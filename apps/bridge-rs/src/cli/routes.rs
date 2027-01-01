@@ -106,24 +106,17 @@ impl Instance {
         let cfg = &value["config"];
         let mut model = cfg["model"].clone();
         let mut effort = cfg["model_reasoning_effort"].clone();
-        if !model.is_string() || !effort.is_string() {
-            let data = server.call("model/list", json!({})).await?;
-            if let Some(row) = data["data"].as_array().and_then(|a| {
-                a.iter().find(|m| {
-                    if model.is_string() {
-                        m["model"] == model
-                    } else {
-                        m["isDefault"] == true
-                    }
-                })
-            }) {
-                model = row["model"].clone();
-                if !effort.is_string() {
-                    effort = row["defaultReasoningEffort"].clone();
-                }
-            }
+        let row = server.model(&model).await?;
+        if !model.is_string() {
+            model = row["model"].clone();
         }
-        let result = json!({"settings":{"model":model,"effort":effort,"serviceTier":cfg["service_tier"],"mode":"default"},"models":[]});
+        if !effort.is_string() {
+            effort = row["defaultReasoningEffort"].clone();
+        }
+        let result = images::settings(
+            &json!({"model":model,"effort":effort,"serviceTier":cfg["service_tier"],"mode":"default"}),
+            images::supported(&row),
+        );
         if model.is_string() && effort.is_string() {
             self.defaults.insert(cwd, stamp, result.clone());
         }
@@ -188,7 +181,11 @@ impl Instance {
                 result["thread"]["turns"] = turns;
             }
         }
-        Conversation::new(&result)
+        let mut session = Conversation::new(&result)?;
+        if !read {
+            session.supports_images = images::supported(&server.model(&result["model"]).await?);
+        }
+        Ok(session)
     }
 
     async fn watch(&mut self, server: &mut Server, r: &RelayRequest) -> Result<Value> {
@@ -258,6 +255,7 @@ impl Instance {
             return Err(UNKNOWN);
         }
         let mut session = Conversation::new(&r).map_err(|_| UNKNOWN)?;
+        session.supports_images = images::supported(&server.model(&r["model"]).await.map_err(|_| UNKNOWN)?);
         session.needs_guard = true;
         server.sessions.insert(id.to_owned(), session);
         if let Some(title) = p["title"].as_str() {
@@ -291,17 +289,12 @@ impl Instance {
         match r.method.as_str() {
             "turn.send" => {
                 if !only(p, &["threadId", "text", "images", "attachments"])
-                    || ["images", "attachments"].iter().any(|k| {
-                        p.get(k)
-                            .is_some_and(|v| !v.as_array().is_some_and(|a| a.is_empty()))
-                    })
+                    || p.get("attachments")
+                        .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
                 {
                     return Err(UNSUPPORTED);
                 }
-                let text = p["text"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 32000)
-                    .ok_or(BAD)?;
+                let input = images::input(p, session.supports_images)?;
                 if session.busy.is_some()
                     || session.current().is_some()
                     || !session.approvals.is_empty()
@@ -326,7 +319,12 @@ impl Instance {
                         return Err(error("PERMISSIONS_CHANGED", "电脑权限已变化，请重新确认"));
                     }
                 }
-                let response=server.call("turn/start",json!({"threadId":id,"clientUserMessageId":r.request_id,"input":[{"type":"text","text":text}]})).await?;
+                let response = server
+                    .call(
+                        "turn/start",
+                        json!({"threadId":id,"clientUserMessageId":r.request_id,"input":input}),
+                    )
+                    .await?;
                 let session = server.sessions.get_mut(id).ok_or(UNKNOWN)?;
                 session
                     .upsert(&response["turn"], false)
@@ -395,16 +393,21 @@ impl Instance {
                 }
                 Ok(json!({"ok":true}))
             }
-            "thread.permissions.read" | "thread.settings.read" => {
+            "thread.permissions.read" | "thread.settings.read" | "thread.images" => {
                 let s = server
                     .sessions
                     .get(thread_id(&p["threadId"])?)
                     .filter(|s| s.devices.contains(&r.device_id))
                     .ok_or(MISSING)?;
-                if r.method == "thread.permissions.read" {
+                if r.method == "thread.images" {
+                    if !only(p, &["threadId", "messageId", "imageIndex", "chunkIndex"]) {
+                        return Err(BAD);
+                    }
+                    images::preview(s, p)
+                } else if r.method == "thread.permissions.read" {
                     Ok(s.permissions.clone())
                 } else {
-                    Ok(json!({"settings":s.settings,"models":[]}))
+                    Ok(images::settings(&s.settings, s.supports_images))
                 }
             }
             "thread.create" | "turn.send" | "turn.stop" | "approval.reply" => {

@@ -27,6 +27,8 @@ function fixture(t,options={}) {
     server.write = frame=>server.writes.push(frame);
     server.call = async (method,params)=>{
       server.calls.push({method,params});
+      if (method==='config/read') return {config:{model:'example',model_reasoning_effort:'medium'}};
+      if (method==='model/list') return {data:[{model:'example',inputModalities:server.modes ?? ['text','image']}]};
       if (method==='thread/list') return {data:[server.thread]};
       if (method==='thread/turns/list') return {data:[...server.thread.turns].reverse()};
       if (method==='thread/name/set' && server.noName) throw new Error('敏感错误');
@@ -97,6 +99,56 @@ test('CLI 首条发送核对权限、订阅和实例，重复编号去重，拒�
   await assert.rejects(request('turn.stop',{threadId,expectedTurnId:'其他'}),{code:'STALE_TURN'});
   await request('turn.stop',{threadId,expectedTurnId:'turn-1'});
   assert.deepEqual(server.calls.at(-1),{method:'turn/interrupt',params:{threadId,turnId:'turn-1'}});
+});
+
+test('CLI 首条纯图、历史与预览共用订阅边界，快照不包含图片正文',async t=>{
+  const {request,server,threadId} = await fixture(t);
+  server.permissions = {model:'example',reasoningEffort:'medium'};
+  const {selectedProjectId:projectId} = await request('projects.list');
+  assert.equal((await request('thread.create.settings',{projectId})).models[0].supportsImages,true);
+  await request('thread.create',{projectId});
+  const {snapshot} = await request('thread.watch',{threadId});
+  assert.equal(snapshot.supportsImages,true);
+  assert.equal(snapshot.supportsAttachments,false);
+  assert.equal((await request('thread.settings.read',{threadId})).models[0].supportsImages,true);
+  const firstMessageGuard = {permissionRevision:snapshot.permissionSettings.revision,confirmedFullAccess:false};
+  const url = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAEElEQVR4nGNgGAWjYBTAAAADEAABPywr7AAAAABJRU5ErkJggg==';
+  const extra = {firstMessageGuard,requestId:randomUUID()};
+  const p = {threadId,text:'',images:[url],attachments:[]};
+  await assert.rejects(request('turn.send',{...p,images:[url,url,url,url]},{firstMessageGuard}),{code:'BAD_PARAMS'});
+  for (const images of [['https://example.com/a.png'],[{type:'localImage',path:'a.png'}],['data:image/jpeg;base64,AA==']])
+    await assert.rejects(request('turn.send',{...p,images},{firstMessageGuard}),{code:'BAD_IMAGES'});
+  await assert.rejects(request('turn.send',{...p,attachments:['file']},{firstMessageGuard}),{code:'METHOD_NOT_ALLOWED'});
+  await assert.rejects(request('turn.send',p),{code:'PERMISSIONS_CHANGED'});
+  await request('turn.send',p,extra);
+  await request('turn.send',p,extra);
+  const sent = server.calls.filter(c=>c.method==='turn/start');
+  assert.equal(sent.length,1);
+  assert.deepEqual(sent[0].params.input,[{type:'image',url}]);
+  server.emit('notification','item/completed',{threadId,turnId:'turn-1',item:{
+    type:'userMessage',id:'photo',content:[...sent[0].params.input,{type:'localImage',path:'private.png'}]}});
+  server.emit('notification','turn/completed',{threadId,turn:{id:'turn-1',items:[],status:'completed'}});
+  const history = (await request('thread.history',{threadId})).snapshot;
+  assert.equal(history.messages[0].imageCount,1);
+  assert.equal(history.messages[0].text,'');
+  assert.doesNotMatch(JSON.stringify(history),/data:image|private\.png/);
+  const read = {threadId,messageId:'photo',imageIndex:0,chunkIndex:0};
+  assert.deepEqual(await request('thread.images',read),{data:url,imageCount:1,chunkCount:1});
+  await assert.rejects(request('thread.images',{...read,chunkIndex:1}),{code:'BAD_PARAMS'});
+  await assert.rejects(request('thread.images',read,{deviceId:'phone-2'}),{code:'THREAD_NOT_FOUND'});
+  await request('thread.unwatch',{threadId});
+  await assert.rejects(request('thread.images',read),{code:'THREAD_NOT_FOUND'});
+});
+
+test('CLI 明确声明纯文字模型时拒绝图片，仍允许发送文字',async t=>{
+  const {request,server,threadId} = await fixture(t);
+  server.permissions = {model:'example'};
+  server.modes = ['text'];
+  const {snapshot} = await request('thread.watch',{threadId});
+  assert.equal(snapshot.supportsImages,false);
+  await assert.rejects(request('turn.send',{threadId,text:'保留',images:['data:image/jpeg;base64,/9j/4A==']}),{code:'BAD_IMAGES'});
+  await request('turn.send',{threadId,text:'测试'});
+  assert.deepEqual(server.calls.at(-1).params.input,[{type:'text',text:'测试'}]);
 });
 
 test('CLI 只读与自动审查组合沿用原权限，不能降级审查或误认定制沙箱',async t=>{

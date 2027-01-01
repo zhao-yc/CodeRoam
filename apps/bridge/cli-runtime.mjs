@@ -23,15 +23,38 @@ const canonical = dir => {
 };
 const key = dir => process.platform === 'win32' ? dir.toLowerCase() : dir;
 
+// 只暴露实际使用的模型供手机核对首条图片，目录中没有的自定义模型由 CLI 判断。
+function imageSettings(settings,supportsImages) {
+  const id = settings?.model;
+  return {settings,models:id ? [{id,label:id,defaultEffort:settings.effort ?? '',efforts:[],speeds:[],supportsImages}] : []};
+}
+
 class CliProjects extends NewThreadService {
   constructor(home, workspaces, server) {
+    // 目录和并发中的读取只属于当前 CLI 进程，断开后随实例释放。
+    let catalog;
+    const model = async id => {
+      catalog ??= server.call('model/list',{}).then(r=>Array.isArray(r.data) ? r.data : []).catch(error=>{
+        catalog = undefined;
+        if (['CLI_METHOD_UNAVAILABLE','CLI_REJECTED'].includes(error.code)) return [];
+        throw error;
+      });
+      return (await catalog).find(m=>id ? m.model===id || m.id===id : m.isDefault);
+    };
     super({ codexHome:home, creation:{ async readConfig(cwd) {
       const { config } = await server.call('config/read', { cwd, includeLayers:false });
-      if (config?.model && config.model_reasoning_effort) return {config};
-      const { data } = await server.call('model/list', {});
-      return {config, defaultModel:data.find(m=>config?.model ? m.model===config.model : m.isDefault)};
+      return {config, defaultModel:await model(config?.model)};
     }} });
+    this.model = model;
     this.workspaces = workspaces;
+  }
+  async supportsImages(id) {
+    const modes = (await this.model(id))?.inputModalities;
+    return !Array.isArray(modes) || modes.includes('image');
+  }
+  async settings(projectId) {
+    const {settings} = await super.settings(projectId);
+    return imageSettings(settings,await this.supportsImages(settings.model));
   }
   projects() {
     if (this.workspaces === undefined) return super.projects();
@@ -238,7 +261,9 @@ export class CliRuntime extends EventEmitter {
         await server.call('thread/resume',{threadId:id,...(turns ? {excludeTurns:true} : {})},true);
       if (server.closed || result?.thread?.id !== id || key(result.thread.cwd) !== key(data[0].cwd)) throw changed();
       if (turns && !result.thread.turns?.length) result.thread.turns = turns;
-      return readOnly ? new CliConversation(server,result,()=>{}) : this.register(result);
+      if (readOnly) return new CliConversation(server,result,()=>{});
+      result.supportsImages = await this.projects.supportsImages(result.model);
+      return this.register(result);
     };
     const loading = load();
     this.opening.set(id,loading);
@@ -254,6 +279,7 @@ export class CliRuntime extends EventEmitter {
     if (!threadKey(threadId)) throw unknown();
     this.journal.checkpoint(deviceId,requestId,{threadId});
     if (this.server.closed || key(result.thread.cwd) !== key(cwd)) throw unknown();
+    result.supportsImages = await this.projects.supportsImages(result.model).catch(()=>{throw unknown();});
     const session = this.register(result);
     session.needsGuard = true;
     if (params.title) {
@@ -291,10 +317,11 @@ export class CliRuntime extends EventEmitter {
       if (session) { session.devices.delete(deviceId); this.releaseIdle(session); }
       return {ok:true};
     }
-    if (method === 'thread.permissions.read' || method === 'thread.settings.read') {
+    if (method === 'thread.permissions.read' || method === 'thread.settings.read' || method === 'thread.images') {
       if (!session?.devices.has(deviceId)) throw missing();
+      if (method === 'thread.images') return session.preview(p);
       if (method === 'thread.permissions.read') return session.permissions();
-      return {settings:executionSettings(session.state),models:[]};
+      return imageSettings(executionSettings(session.state),session.supportsImages);
     }
     if (!['thread.create','turn.send','turn.stop','approval.reply'].includes(method)) throw unsupported();
     const params = firstMessageGuard === undefined ? p : {...p,firstMessageGuard};

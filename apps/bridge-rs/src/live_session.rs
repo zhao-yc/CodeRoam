@@ -585,6 +585,11 @@ fn approvals<'a>(state: &'a Value, active: &'a str) -> impl Iterator<Item = Appr
 
 /// 手机只收到显式选择的对话与待审批字段。桌面内部对象和执行结果都不能直接跨中转。
 pub(crate) fn project(state: &Value) -> Value {
+    project_with_images(state, |_| 0)
+}
+
+/// CLI 只投影已校验的用户图片数量。桌面 IPC 没有对应的读取通道，不接受原始帧自报的图片数量。
+pub(crate) fn project_with_images(state: &Value, count: impl Fn(&Value) -> usize) -> Value {
     let turns = turns(state);
     let active = active_turn(&turns);
     let mut visible = VecDeque::new();
@@ -609,14 +614,19 @@ pub(crate) fn project(state: &Value) -> Value {
                 continue;
             }
             let text = visible_text(content, budget.min(32000));
-            if text.is_empty() {
+            let image_count = if role == "user" { count(item) } else { 0 };
+            if text.is_empty() && image_count == 0 {
                 continue;
             }
             budget = budget.saturating_sub(text.chars().count());
-            visible.push_front(json!({
+            let mut message = json!({
                 "id":id, "role":role, "kind":kind, "text":text,
                 "turnId":turn["turnId"], "phase":item["phase"], "status":turn["status"],
-            }));
+            });
+            if image_count > 0 {
+                message["imageCount"] = json!(image_count);
+            }
+            visible.push_front(message);
             if visible.len() == MAX_MESSAGES || budget == 0 {
                 break;
             }

@@ -1,5 +1,6 @@
 mod config;
 mod conversation;
+mod images;
 mod routes;
 mod settings_cache;
 #[cfg(test)]

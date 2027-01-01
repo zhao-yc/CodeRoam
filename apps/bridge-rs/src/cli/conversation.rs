@@ -9,6 +9,7 @@ pub(super) struct Conversation {
     pub busy: Option<PendingWork>,
     pub permissions: Value,
     pub settings: Value,
+    pub supports_images: bool,
     pub needs_guard: bool,
     pub dirty: bool,
     pub touched: Instant,
@@ -64,7 +65,7 @@ pub(super) fn settings(r: &Value) -> Value {
     json!({"mode":"default","model":r["model"],"effort":r["reasoningEffort"],"serviceTier":r["serviceTier"]})
 }
 
-// 只保留文本，不持久化工具输入输出或模型内部帧。
+// 图片正文仅保留在当前会话内，不能把本地路径、工具输入输出或模型内部帧传给手机。
 fn visible(item: &Value) -> Option<Value> {
     let id = identifier(&item["id"])?;
     match item["type"].as_str()? {
@@ -77,7 +78,8 @@ fn visible(item: &Value) -> Option<Value> {
                 .flat_map(str::chars)
                 .take(32000)
                 .collect::<String>();
-            Some(json!({"id":id,"type":"userMessage","content":text}))
+            let images = images::from_content(item["content"].as_array()?);
+            Some(json!({"id":id,"type":"userMessage","content":text,"images":images}))
         }
         "agentMessage" => Some(
             json!({"id":id,"type":"agentMessage","text":item["text"].as_str().unwrap_or("").chars().take(120000).collect::<String>(),"phase":item["phase"].as_str()}),
@@ -108,6 +110,7 @@ impl Conversation {
             busy: None,
             permissions: permissions(r),
             settings: settings(r),
+            supports_images: true,
             needs_guard: false,
             dirty: false,
             touched: Instant::now(),
@@ -131,7 +134,9 @@ impl Conversation {
     }
 
     pub fn snapshot(&self) -> Value {
-        let mut v = crate::live_session::project(&self.state);
+        let mut v = crate::live_session::project_with_images(&self.state, |item| {
+            item["images"].as_array().map_or(0, Vec::len)
+        });
         // 手机依赖回合状态渲染中断和失败提示；只投影编号和状态，不传原始错误或工具输出。
         let turns: Vec<_> = self.state["turns"]
             .as_array()
@@ -145,7 +150,7 @@ impl Conversation {
         v["permissionSettings"] = self.permissions.clone();
         v["executionSettings"] = self.settings.clone();
         v["supportsAttachments"] = json!(false);
-        v["supportsImages"] = json!(false);
+        v["supportsImages"] = json!(self.supports_images);
         v
     }
 

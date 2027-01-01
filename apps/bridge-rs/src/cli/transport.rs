@@ -11,6 +11,7 @@ pub(super) struct Server {
     stdin: ChildStdin,
     pub frames: mpsc::Receiver<Value>,
     next: u64,
+    models: Option<Vec<Value>>,
     pub sessions: HashMap<String, Conversation>,
     pub broken: bool,
 }
@@ -70,6 +71,7 @@ impl Server {
             stdin,
             frames,
             next: 0,
+            models: None,
             sessions: HashMap::new(),
             broken: false,
         };
@@ -85,6 +87,34 @@ impl Server {
             .write(json!({"method":"initialized","params":{}}))
             .await?;
         Ok(server)
+    }
+
+    /// 模型目录只在当前实例的 CLI 进程内复用。旧版不提供目录时仍可使用已配置的模型。
+    pub async fn model(&mut self, model: &Value) -> Result<Value> {
+        if self.models.is_none() {
+            let rows = match self.call("model/list", json!({})).await {
+                Ok(mut response) => response["data"].take(),
+                Err(UNSUPPORTED) => json!([]),
+                Err(e) if e.code == "CLI_REJECTED" => return Ok(Value::Null),
+                Err(e) => return Err(e),
+            };
+            if let Value::Array(rows) = rows {
+                self.models = Some(rows);
+            }
+        }
+        Ok(self
+            .models
+            .iter()
+            .flatten()
+            .find(|row| {
+                if model.is_string() {
+                    row["model"] == *model || row["id"] == *model
+                } else {
+                    row["isDefault"] == true
+                }
+            })
+            .cloned()
+            .unwrap_or_default())
     }
 
     pub async fn close(mut self) {

@@ -61,6 +61,61 @@ fn fixture() -> Value {
 }
 
 #[test]
+fn image_input_is_bounded_and_never_interprets_paths() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut buf = vec![0; 320 * 1024];
+    buf[..4].copy_from_slice(&[255, 216, 255, 224]);
+    let jpeg = |bytes: &[u8]| format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
+    let good = jpeg(&buf);
+    let p = json!({"text":"","images":[good]});
+    assert_eq!(images::input(&p, true).unwrap()[0]["type"], "image");
+    assert!(images::input(&p, false).is_err());
+    assert!(!images::supported(&json!({"inputModalities":["text"]})));
+    assert!(images::supported(
+        &json!({"inputModalities":["text","image"]})
+    ));
+    buf.push(0);
+    for bad in [
+        json!(null),
+        json!("file.png"),
+        json!(["https://example.com/a.png"]),
+        json!([{"type":"localImage","path":"a.png"}]),
+        json!([jpeg(&buf)]),
+        json!(["data:image/png;base64,/9j/4A=="]),
+        json!(["data:image/jpeg;base64,/9j/4B=="]),
+        json!(vec!["data:image/jpeg;base64,/9j/4A=="; 4]),
+    ] {
+        assert!(images::input(&json!({"text":"测试","images":bad}), true).is_err());
+    }
+    assert!(images::input(&json!({"text":"  ","images":[]}), true).is_err());
+}
+
+#[test]
+fn image_only_turn_survives_completion_without_leaking_inline_data() {
+    let mut c = Conversation::new(&fixture()).unwrap();
+    let src = "data:image/jpeg;base64,/9j/4A==";
+    let item = json!({"type":"userMessage","id":"photo","content":[
+        {"type":"localImage","path":"private.jpg"},{"type":"image","url":"https://example.com/image"},
+        {"type":"image","url":src}]});
+    c.notify("item/completed", &json!({"turnId":"t","item":item}))
+        .unwrap();
+    c.notify(
+        "turn/completed",
+        &json!({"turn":{"id":"t","status":"completed","items":[]}}),
+    )
+    .unwrap();
+    let snapshot = c.snapshot();
+    assert_eq!(snapshot["messages"][0]["imageCount"], 1);
+    assert_eq!(snapshot["messages"][0]["text"], "");
+    assert!(!snapshot.to_string().contains(src));
+    assert!(!snapshot.to_string().contains("private.jpg"));
+    let mut p = json!({"messageId":"photo","imageIndex":0,"chunkIndex":0});
+    assert_eq!(images::preview(&c, &p).unwrap()["data"], src);
+    p["chunkIndex"] = json!(1);
+    assert_eq!(images::preview(&c, &p), Err(BAD));
+}
+
+#[test]
 fn restricted_permissions_preserve_reviewer() {
     let mut r = fixture();
     let preset = Conversation::new(&r).unwrap().permissions;
