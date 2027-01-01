@@ -8,7 +8,22 @@ fn only(v: &Value, allowed: &[&str]) -> bool {
 }
 
 fn listing() -> Value {
-    json!({"sourceKinds":["cli","vscode","appServer","unknown"],"currentAccountOnly":true,"modelProviders":[],"sortKey":"updated_at"})
+    // 手机列表只需索引元数据。逐条扫描历史文件可能超过中转时限，导致同实例的发送和审批也被阻塞。
+    json!({
+        "sourceKinds":["cli","vscode","appServer","unknown"],
+        "currentAccountOnly":true,
+        "useStateDbOnly":true,
+        "modelProviders":[],
+        "sortKey":"updated_at"
+    })
+}
+
+#[test]
+fn list_and_resume_use_current_account_index() {
+    let query = listing();
+    assert_eq!(query["currentAccountOnly"], true);
+    assert_eq!(query["useStateDbOnly"], true);
+    assert_eq!(query["sourceKinds"], json!(["cli","vscode","appServer","unknown"]));
 }
 
 impl Instance {
