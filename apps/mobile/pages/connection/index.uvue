@@ -6,16 +6,25 @@
         <text class="group-title">连接状态</text>
         <view id="connection-overview" class="section overview"><view class="overview-heading"><app-icon name="link" :size="25" /><text class="page-title">{{ connectionStatusLabel }}</text></view><text class="description">{{ connectionSummary }}</text><text v-if="!connection.connected && connection.configured && connection.error.length > 0" class="error-note">暂时无法连接，请检查网络及电脑端连接服务，或核对接入配置。</text><view v-if="connection.configured && !connection.connected" class="retry-button button-secondary inline-progress-button"><action-progress :busy="reconnecting" /><text class="inline-progress-caption" style="color: #1a2135; font-size: 14px;">重新连接</text><button class="inline-progress-hitbox" style="background-color: transparent;" :disabled="reconnecting" :aria-label="reconnecting ? '正在连接' : '重新连接'" @click="reconnect"></button></view></view>
         <view v-if="connection.configured" class="computer-section">
-          <view class="computer-heading"><text class="group-title computer-group-title">已授权的电脑</text><button v-if="connection.computers.length > 1" class="sort-toggle button-secondary" :aria-label="sorting ? '完成电脑排序' : '调整电脑顺序'" @click="sorting = !sorting">{{ sorting ? '完成' : '排序' }}</button></view>
+          <view class="computer-heading"><text class="group-title computer-group-title">已授权的电脑</text><button v-if="sorting || computers.length > 1" class="sort-toggle button-secondary" :aria-label="sorting ? '完成电脑排序' : '调整电脑顺序'" @click="sorting = !sorting">{{ sorting ? '完成' : '排序' }}</button></view>
           <text class="description computer-description">{{ sorting ? '使用上移、下移调整顺序，自动保存到当前设备，首页电脑栏同步更新。' : '点击查看资料，编辑名称和图标。可通过排序调整首页电脑栏顺序。' }}</text>
           <view class="computer-list">
-          <text v-if="connection.computers.length == 0" class="hint">{{ connection.connected ? '暂无可访问的电脑。' : '连接后更新电脑列表。' }}</text>
-          <view v-for="(computer, index) in connection.computers" :key="computer.id" :class="['computer-option action-frame', index > 0 ? 'computer-separated' : '']">
-            <app-icon :name="iconForComputer(computer)" :size="23" /><text class="option-name">{{ computer.label }}</text>
-            <view v-if="sorting" class="sort-actions"><button class="sort-button button-secondary" :disabled="index == 0" :aria-label="'上移' + computer.label" @click="moveComputer(computer.id, -1)">上移</button><button class="sort-button button-secondary" :disabled="index == connection.computers.length - 1" :aria-label="'下移' + computer.label" @click="moveComputer(computer.id, 1)">下移</button></view>
-            <template v-else><view :class="['dot', connection.connected && computer.online ? 'online' : 'offline']"></view><text class="state">{{ localComputerConnectionLabel(computer) }}</text><app-icon name="chevron-right" :size="18" tone="muted" /><button class="action-hitbox" hover-class="action-pressed" :aria-label="'查看并编辑' + computer.label" @click="editComputer(computer.id)"></button></template>
+            <text v-if="computers.length == 0" class="hint">{{ connection.connected ? '列表中暂无电脑。' : '连接后更新电脑列表。' }}</text>
+            <view v-for="(computer, index) in computers" :key="computer.id" :class="['computer-option', index > 0 ? 'computer-separated' : '']">
+              <view class="computer-details action-frame">
+                <app-icon :name="iconForComputer(computer)" :size="23" />
+                <text class="option-name">{{ computer.label }}</text>
+                <template v-if="!sorting">
+                  <view :class="['dot', connection.connected && computer.online ? 'online' : 'offline']"></view>
+                  <text class="state">{{ localComputerConnectionLabel(computer) }}</text>
+                  <app-icon name="chevron-right" :size="18" tone="muted" />
+                  <button class="action-hitbox" hover-class="action-pressed" :aria-label="'查看并编辑' + computer.label" @click="editComputer(computer.id)"></button>
+                </template>
+              </view>
+              <view v-if="sorting" class="sort-actions"><button class="sort-button button-secondary" :disabled="index == 0" :aria-label="'上移' + computer.label" @click="moveComputer(computer.id, -1)">上移</button><button class="sort-button button-secondary" :disabled="index == computers.length - 1" :aria-label="'下移' + computer.label" @click="moveComputer(computer.id, 1)">下移</button></view>
+              <button v-else-if="connection.connected && !computer.online" class="remove-button button-danger" :disabled="confirming" :aria-label="'删除离线电脑 ' + computer.label" @click="removeComputer(computer)">删除</button>
+            </view>
           </view>
-        </view>
         </view>
         <text class="group-title">连接管理</text>
         <view id="connection-config" class="section">
@@ -35,7 +44,7 @@
 import { computed, ref, watch } from 'vue'
 import { useManualReconnect } from '../../services/manual-reconnect.uts'
 import { bridge, connection, Computer, computerIcon } from '../../services/bridge.uts'
-import { connectionStatusLabel, connectionSummary, computerConnectionLabel } from '../../services/connection-presentation.uts'
+import { connectionStatusLabel, connectionSummary, computers, computerConnectionLabel } from '../../services/connection-presentation.uts'
 import ConnectionEditor from '../../components/connection-editor/connection-editor.uvue'
 import TaskNotice from '../../components/task-notice/task-notice.uvue'
 import AppIcon from '../../components/app-icon/app-icon.uvue'
@@ -81,8 +90,9 @@ function closeEditor() { if (!editorBusy.value) editingComputer.value = null }
 watch((): string => connection.configurationRevision.toString() + ':' + connection.computers.map((computer: Computer): string => computer.id).join('|'), () => { editingComputer.value = null; editorBusy.value = false; pageRevision++; confirming.value = false })
 
 // 确认框关闭后重新检查操作锁与配对版本，避免确认期间出现新的提交。
-function confirmMaintenance(title: string, content: string, confirmText: string, action: () => void) {
-  if (confirming.value || hasPendingCommands.value) { if (hasPendingCommands.value) notify('请先等待提交完成或核对原操作结果'); return }
+function confirmMaintenance(title: string, content: string, confirmText: string, action: () => void, requiresIdle: boolean = true) {
+  if (confirming.value) return
+  if (requiresIdle && hasPendingCommands.value) { notify('请先等待提交完成或核对原操作结果'); return }
   uni.hideKeyboard()
   const revision = pageRevision
   confirming.value = true
@@ -90,9 +100,19 @@ function confirmMaintenance(title: string, content: string, confirmText: string,
     if (!alive || revision != pageRevision) return
     confirming.value = false
     if (!result.confirm) return
-    if (hasPendingCommands.value) { notify('请先等待提交完成或核对原操作结果'); return }
+    if (requiresIdle && hasPendingCommands.value) { notify('请先等待提交完成或核对原操作结果'); return }
     action()
   }, fail: (_) => { if (alive && revision == pageRevision) confirming.value = false } })
+}
+
+// 删除只处理本机列表，已有任务仍可在任务记录中查看。
+function removeComputer(computer: Computer) {
+  const id = computer.id
+  confirmMaintenance('删除离线电脑', '将从本设备的列表移除「' + computer.label + '」。这台电脑或实例再次上线时会自动显示。', '删除', () => {
+    try {
+      notify(bridge.removeOfflineComputer(id) ? '已从列表删除' : '设备状态已更新，暂不能删除')
+    } catch (_) { notify('无法保存电脑列表，请检查本地存储权限') }
+  }, false)
 }
 
 // 保存不等于握手成功：留在本页显示真实连接进展，原始异常不进入提示。
@@ -145,7 +165,9 @@ function localComputerConnectionLabel(computer: Computer): string { return compu
 .sort-actions { flex-direction: row; flex-shrink: 0; }
 .sort-button { margin: 0 0 0 6px; padding: 0 10px; height: 44px; line-height: 44px; font-size: 13px; border-radius: 10px; }
 .sort-button[disabled] { opacity: 0.35; }
-.computer-option { min-height: 68px; padding: 12px 4px; flex-direction: row; align-items: center; }
+.computer-option { min-height: 68px; padding: 0 4px; flex-direction: row; align-items: center; }
+.computer-details { flex: 1; flex-shrink: 1; min-width: 0; min-height: 67px; flex-direction: row; align-items: center; }
+.remove-button { flex-shrink: 0; margin: 0 0 0 8px; padding: 0 10px; min-width: 44px; height: 44px; line-height: 44px; font-size: 13px; border-radius: 10px; }
 .option-name { flex: 1; min-width: 0; color: #1a2135; font-size: 15px; line-height: 22px; margin-left: 14px; margin-right: 10px; lines: 1; text-overflow: ellipsis; }
 .dot { width: 6px; height: 6px; border-radius: 3px; margin-right: 6px; flex-shrink: 0; }
 .online { background-color: #18765d; }

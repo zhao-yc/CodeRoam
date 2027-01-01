@@ -118,7 +118,7 @@ function replyError(message: string, unknown: boolean): Error {
   return error
 }
 export type PendingCommand = { id: string, hostId: string, threadId: string, method?: string, namespace?: string }
-type ConnectionState = { cacheNamespace: string, supportsHostProfiles: boolean, supportsConversationCache: boolean, supportsConversationPreview: boolean, contentRevision: string, subscriptionRevision: number, subscribedHostId: string, subscribedThreadId: string, configurationRevision: number, connectionAttempt: number, desktopNavigationError: string, status: string, connected: boolean, configured: boolean, error: string, conversationError: string, hostId: string, computers: Computer[], threads: ThreadSummary[], threadsLoading: boolean, threadsLoadedHostId: string, snapshot: Conversation | null, preview: Conversation | null, activeThreadId: string, epoch: string, sequence: number, pendingCommandId: string, pendingCommands: PendingCommand[] }
+type ConnectionState = { cacheNamespace: string, supportsHostProfiles: boolean, supportsConversationCache: boolean, supportsConversationPreview: boolean, contentRevision: string, subscriptionRevision: number, subscribedHostId: string, subscribedThreadId: string, configurationRevision: number, connectionAttempt: number, desktopNavigationError: string, status: string, connected: boolean, configured: boolean, error: string, conversationError: string, hostId: string, computers: Computer[], removedComputerIds: string[], threads: ThreadSummary[], threadsLoading: boolean, threadsLoadedHostId: string, snapshot: Conversation | null, preview: Conversation | null, activeThreadId: string, epoch: string, sequence: number, pendingCommandId: string, pendingCommands: PendingCommand[] }
 
 export type ThreadListUpdate = { hostId: string, threads: ThreadSummary[], revision: number, generation?: string, syncing?: boolean, syncError?: string, catchup?: boolean }
 type LiveThreadListsState = { updates: ThreadListUpdate[] }
@@ -126,7 +126,7 @@ export const liveThreadLists = reactive<LiveThreadListsState>({ updates: [] as T
 
 export const connection = reactive<ConnectionState>({
   cacheNamespace: '', supportsHostProfiles: false, supportsConversationCache: false, supportsConversationPreview: false, contentRevision: '', configurationRevision: 0, connectionAttempt: 0, desktopNavigationError: '', status: '尚未配置', connected: false, configured: false, error: '', conversationError: '', hostId: '',
-  computers: [] as Computer[], threads: [] as ThreadSummary[], threadsLoading: false, threadsLoadedHostId: '', snapshot: null as Conversation | null, preview: null as Conversation | null,
+  computers: [] as Computer[], removedComputerIds: [] as string[], threads: [] as ThreadSummary[], threadsLoading: false, threadsLoadedHostId: '', snapshot: null as Conversation | null, preview: null as Conversation | null,
   subscriptionRevision: 0, subscribedHostId: '', subscribedThreadId: '', activeThreadId: '', epoch: '', sequence: 0, pendingCommandId: '', pendingCommands: [] as PendingCommand[]
 })
 
@@ -163,6 +163,42 @@ class MobileBridge {
   conversationUpdateRevision = 0
   migrateDeleteCommands = false
 
+  visibleComputers(): Computer[] {
+    return connection.computers.filter((computer: Computer): boolean => computer.online || connection.removedComputerIds.indexOf(computer.id) < 0)
+  }
+
+  private removedComputersKey(): string { return 'codex-mobile-removed-computers-' + connection.cacheNamespace }
+
+  private readRemovedComputers(): string[] {
+    if (connection.cacheNamespace.length == 0) return [] as string[]
+    try {
+      const raw = uni.getStorageSync(this.removedComputersKey())
+      if (typeof raw != 'string' || raw.length == 0) return [] as string[]
+      const ids = JSON.parse<string[]>(raw)
+      return ids != null && Array.isArray(ids) ? ids.filter((id: string): boolean => typeof id == 'string') : [] as string[]
+    } catch (_) { return [] as string[] }
+  }
+
+  // 只保存当前配对的列表偏好。再检查实时离线状态，避免确认期间恢复在线的设备被移除。
+  removeOfflineComputer(id: string): boolean {
+    if (!connection.connected || !connection.computers.some((computer: Computer): boolean => computer.id == id && computer.online == false)) return false
+    if (connection.cacheNamespace.length == 0) throw new Error('无法保存电脑列表')
+    const ids = this.readRemovedComputers()
+    if (ids.indexOf(id) < 0) ids.push(id)
+    uni.setStorageSync(this.removedComputersKey(), JSON.stringify(ids))
+    connection.removedComputerIds = ids
+    return true
+  }
+
+  // 收到权威上线状态后恢复该设备的列表位置，保留其他离线设备的移除记录。
+  private restoreOnlineComputers() {
+    const ids = connection.removedComputerIds
+    const remaining = ids.filter((id: string): boolean => !connection.computers.some((computer: Computer): boolean => computer.id == id && computer.online))
+    if (remaining.length == ids.length) return
+    try { uni.setStorageSync(this.removedComputersKey(), JSON.stringify(remaining)) } catch (_) {}
+    connection.removedComputerIds = remaining
+  }
+
   // 顺序按当前配对保存在本机，不改变执行电脑或向桌面提交操作。
   computerOrder(): string[] {
     if (connection.cacheNamespace.length == 0) return [] as string[]
@@ -191,14 +227,15 @@ class MobileBridge {
   moveComputer(id: string, direction: number): boolean {
     if (connection.cacheNamespace.length == 0 || (direction != -1 && direction != 1)) return false
     const computers = connection.computers
-    const index = computers.findIndex((item: Computer): boolean => item.id == id)
+    const visible = this.visibleComputers()
+    const index = visible.findIndex((item: Computer): boolean => item.id == id)
     const target = index + direction
-    if (index < 0 || target < 0 || target >= computers.length) return false
+    if (index < 0 || target < 0 || target >= visible.length) return false
     const order = this.computerOrder()
     computers.forEach((computer: Computer) => { if (order.indexOf(computer.id) < 0) order.push(computer.id) })
     const from = order.indexOf(id)
-    const to = order.indexOf(computers[target].id)
-    order[from] = computers[target].id
+    const to = order.indexOf(visible[target].id)
+    order[from] = visible[target].id
     order[to] = id
     try { uni.setStorageSync('codex-mobile-computer-order-' + connection.cacheNamespace, JSON.stringify(order)) }
     catch (_) { throw new Error('无法保存电脑顺序，请检查存储权限') }
@@ -245,6 +282,7 @@ class MobileBridge {
     this.migrateDeleteCommands = !persist
     connection.pendingCommands = [] as PendingCommand[]
     connection.cacheNamespace = parsed.cacheNamespace ?? ''
+    connection.removedComputerIds = this.readRemovedComputers()
     connection.configured = true
     connection.hostId = parsed.hostId
     connection.error = ''; connection.desktopNavigationError = ''
@@ -266,6 +304,7 @@ class MobileBridge {
     connection.configurationRevision++
     this.config = null
     connection.cacheNamespace = ''
+    connection.removedComputerIds = [] as string[]
     this.attempts = 0
     this.listingHost = ''
     connection.configured = false
@@ -314,7 +353,7 @@ class MobileBridge {
             // 明确拒绝后立即废弃本地副本。保留配置用于提示，重启时也不再读取原命名空间。
             config.cacheNamespace = ''
             try { uni.setStorageSync('codex-mobile-connection', JSON.stringify({ relayUrl: config.relayUrl, token: config.token, hostId: config.hostId, cacheNamespace: '' })) } catch (_) {}
-            connection.cacheNamespace = ''; connection.computers = [] as Computer[]
+            connection.cacheNamespace = ''; connection.computers = [] as Computer[]; connection.removedComputerIds = [] as string[]
             connection.threads = [] as ThreadSummary[]; liveThreadLists.updates = [] as ThreadListUpdate[]
             connection.snapshot = null; connection.preview = null; connection.contentRevision = ''; connection.activeThreadId = ''
             connection.status = '需要重新配对'; connection.error = '连接配置已失效，请从电脑重新导入'; return
@@ -482,6 +521,7 @@ class MobileBridge {
       connection.supportsConversationCache = capabilities?.getBoolean('conversationCache') == true
       connection.supportsConversationPreview = capabilities?.getBoolean('conversationPreview') == true
       connection.computers = this.sortComputers(JSON.parse<Computer[]>(JSON.stringify(envelope['hosts'])) ?? [])
+      this.restoreOnlineComputers()
       liveThreadLists.updates = [] as ThreadListUpdate[]
       this.connecting = false; connection.connectionAttempt = 0; this.attempts = 0; connection.connected = true; connection.status = '已连接'; connection.error = ''
       this.heartbeat()
@@ -490,6 +530,7 @@ class MobileBridge {
       const previousComputers = connection.computers
       const wasOnline = connection.computers.some((computer: Computer): boolean => computer.id == connection.hostId && computer.online)
       connection.computers = this.sortComputers(JSON.parse<Computer[]>(JSON.stringify(envelope['hosts'])) ?? [])
+      this.restoreOnlineComputers()
       liveThreadLists.updates = liveThreadLists.updates.filter((item: ThreadListUpdate): boolean => connection.computers.some((computer: Computer): boolean => computer.id == item.hostId && computer.online && (computer.instanceGeneration ?? '') == (previousComputers.find((previous: Computer): boolean => previous.id == item.hostId)?.instanceGeneration ?? '')) && previousComputers.some((computer: Computer): boolean => computer.id == item.hostId && computer.online))
       const online = connection.computers.some((computer: Computer): boolean => computer.id == connection.hostId && computer.online)
       const previousGeneration = previousComputers.find((computer: Computer): boolean => computer.id == connection.hostId)?.instanceGeneration ?? ''

@@ -627,6 +627,52 @@ test('电脑排序边界不写存储，保存失败保持原列表，损坏缓�
   assert.match(fs.readFileSync(new URL('../apps/mobile/services/bridge.uts',import.meta.url),'utf8'),/this\.sortComputers\(JSON\.parse<Computer\[\]>/);
 });
 
+test('离线电脑与子实例按配对移除，重新握手仍隐藏，上线后恢复原位置', () => {
+  const f = connectedFixture();
+  const child = 'pc~00000000-0000-4000-8000-000000000002';
+  const hosts = [{id: 'pc', online: true}, {id: child, online: false, parentHostId: 'pc'}, {id: 'old', online: false}];
+  f.bridge.foreground = false;
+  f.bridge.configure(JSON.stringify(f.bridge.config));
+  f.bridge.receive(utsObject({type: 'welcome', hosts}));
+  assert.equal(f.bridge.removeOfflineComputer('pc'), false);
+  assert.equal(f.bridge.removeOfflineComputer('unknown'), false);
+  assert.equal(f.bridge.removeOfflineComputer(child), true);
+  assert.equal(f.bridge.moveComputer('old', -1), true);
+  assert.deepEqual(Array.from(f.bridge.visibleComputers(), computer => computer.id), ['old', 'pc']);
+  assert.equal(f.connection.computers.length, 3);
+  assert.equal(f.connection.hostId, 'pc');
+  assert.deepEqual(f.sent, []);
+
+  const reopened = mobileFixture(f.storage);
+  reopened.bridge.foreground = false;
+  reopened.bridge.restore();
+  reopened.bridge.receive(utsObject({type: 'welcome', hosts}));
+  assert.deepEqual(Array.from(reopened.bridge.visibleComputers(), computer => computer.id), ['old', 'pc']);
+  reopened.bridge.receive(utsObject({type: 'hosts', hosts: hosts.map(computer => computer.id === child ? {...computer, online: true} : computer)}));
+  assert.deepEqual(Array.from(reopened.bridge.visibleComputers(), computer => computer.id), ['old', child, 'pc']);
+  reopened.bridge.receive(utsObject({type: 'hosts', hosts}));
+  assert.equal(reopened.bridge.visibleComputers().length, 3);
+
+  reopened.bridge.removeOfflineComputer('old');
+  reopened.bridge.configure(JSON.stringify(reopened.bridge.config));
+  reopened.bridge.receive(utsObject({type: 'welcome', hosts}));
+  assert.equal(reopened.bridge.visibleComputers().length, 3);
+});
+
+test('移除前重新检查离线状态，断线或保存失败仍保留列表', () => {
+  const f = connectedFixture();
+  f.connection.cacheNamespace = 'pair';
+  f.connection.computers = [{id: 'old', online: false}];
+  f.connection.connected = false;
+  assert.equal(f.bridge.removeOfflineComputer('old'), false);
+  f.connection.connected = true;
+  f.uni.setStorageSync = () => { throw new Error('模拟写入失败'); };
+  assert.throws(() => f.bridge.removeOfflineComputer('old'), /模拟写入失败/);
+  assert.equal(f.bridge.visibleComputers().length, 1);
+  f.connection.computers[0].online = true;
+  assert.equal(f.bridge.removeOfflineComputer('old'), false);
+});
+
 test('问题首屏只接收展示副本，不接收答案和交互目标，实时确认会完整移除失效问题', async () => {
   const f = connectedFixture(); f.connection.supportsConversationPreview = true;
   const opening = f.bridge.openThread('thread'), request = f.sent[0];

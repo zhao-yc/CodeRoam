@@ -1,5 +1,7 @@
 import { computed } from 'vue'
-import { connection, Computer } from './bridge.uts'
+import { bridge, connection, Computer } from './bridge.uts'
+
+export const computers = computed((): Computer[] => bridge.visibleComputers())
 
 // 概览描述整个接入通道，不把最近使用的执行电脑当成唯一连接。
 export const connectionStatusLabel = computed((): string => {
@@ -15,8 +17,9 @@ export const connectionStatusLabel = computed((): string => {
 export const connectionSummary = computed((): string => {
   if (!connection.configured) return '连接电脑后，聊天会自动同步到首页。'
   if (!connection.connected) return connection.status == '需要重新配对' ? '接入配置已失效，请从电脑重新导入。' : '恢复连接后更新电脑状态并继续同步聊天。'
-  const online = connection.computers.filter((computer: Computer): boolean => computer.online).length
-  return connection.computers.length == 0 ? '暂无可访问的电脑，请确认电脑端连接服务已启动。' : online.toString() + ' 台在线，共 ' + connection.computers.length.toString() + ' 台电脑或实例'
+  if (connection.computers.length == 0) return '暂无可访问的电脑，请确认电脑端连接服务已启动。'
+  const online = computers.value.filter((computer: Computer): boolean => computer.online).length
+  return online.toString() + ' 台在线，共 ' + computers.value.length.toString() + ' 台电脑或实例'
 })
 
 // 电脑离线和接入通道断线分别展示，避免把上次状态误报为实时在线。

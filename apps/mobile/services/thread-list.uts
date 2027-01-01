@@ -62,9 +62,9 @@ export function startThreadListCache() {
 
 // 列表标签可以显示离线副本的电脑；连接和操作入口仍检查桥接授权清单。
 export function listDisplayComputers(): Computer[] {
-  const computers = connection.computers.slice()
+  const computers = bridge.visibleComputers()
   threadList.cachedHosts.forEach((host: CachedThreadListHost) => {
-    if (!computers.some((computer: Computer): boolean => computer.id == host.hostId)) computers.push({ id: host.hostId, label: host.label, icon: host.icon, online: false } as Computer)
+    if (connection.removedComputerIds.indexOf(host.hostId) < 0 && !computers.some((computer: Computer): boolean => computer.id == host.hostId)) computers.push({ id: host.hostId, label: host.label, icon: host.icon, online: false } as Computer)
   })
   return computers
 }

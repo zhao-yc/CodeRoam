@@ -6,9 +6,10 @@ import {stripTypeScriptTypes} from 'node:module';
 const plain=value=>JSON.parse(JSON.stringify(value));
 /** 执行实际列表服务，通过可控异步响应检查并发、缓存和授权归属。 */
 function fixture(count=2){
- const requests=[],connection={configurationRevision:1,configured:true,connected:true,error:'',status:'已连接',hostId:'pc0',computers:Array.from({length:count},(_,i)=>({id:'pc'+i,label:'电脑'+i,online:true}))};
+ const requests=[],connection={configurationRevision:1,configured:true,connected:true,error:'',status:'已连接',hostId:'pc0',removedComputerIds:[],computers:Array.from({length:count},(_,i)=>({id:'pc'+i,label:'电脑'+i,online:true}))};
  const watchers=[],liveThreadLists={updates:[]},restores=[],writes=[];
- const context=vm.createContext({watch:(source,callback,options)=>{let previous=source();if(options?.immediate)callback(previous);watchers.push(()=>{const next=source();if(next!==previous){previous=next;callback(next);}});},liveThreadLists,connection,reactive:value=>value,bridge:{readComputerThreads(hostId){return new Promise((resolve,reject)=>requests.push({hostId,resolve,reject}));}},
+ const bridge={visibleComputers:()=>connection.computers.filter(computer=>computer.online||!connection.removedComputerIds.includes(computer.id)),readComputerThreads(hostId){return new Promise((resolve,reject)=>requests.push({hostId,resolve,reject}));}};
+ const context=vm.createContext({watch:(source,callback,options)=>{let previous=source();if(options?.immediate)callback(previous);watchers.push(()=>{const next=source();if(next!==previous){previous=next;callback(next);}});},liveThreadLists,connection,reactive:value=>value,bridge,
   readThreadListCache:namespace=>new Promise((resolve,reject)=>restores.push({namespace,resolve,reject})),
   replaceThreadListCacheHost:(namespace,host)=>writes.push({action:'replace',namespace,host}),
   removeThreadListCacheHost:(namespace,hostId)=>writes.push({action:'removeHost',namespace,hostId}),

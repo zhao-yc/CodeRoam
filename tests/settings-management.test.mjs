@@ -76,7 +76,7 @@ test('旧添加入口展开配置；清除取消不操作，确认后保留页�
 
 test('连接概览按全部实例统计，断线不保留实时在线结论', () => {
   const connection = {configured: false, connected: false, status: '尚未配置', error: '', computers: []};
-  const context = vm.createContext({connection, computed});
+  const context = vm.createContext({connection, computed, bridge: {visibleComputers: () => connection.computers}});
   const source = fs.readFileSync('apps/mobile/services/connection-presentation.uts', 'utf8').replace(/^import .*\r?\n/gm, '').replaceAll('export ', '');
   vm.runInContext(stripTypeScriptTypes(source, {mode: 'transform'}) + ';globalThis.subject={connectionStatusLabel,connectionSummary,computerConnectionLabel};', context);
   const s = context.subject; assert.equal(s.connectionStatusLabel.value, '未配置');
