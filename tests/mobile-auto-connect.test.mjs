@@ -13,7 +13,7 @@ const flush=()=>new Promise(setImmediate);
 function fixture() {
   const declarations=[
     read('const activating =','const actionsVisible ='),
-    ...page.match(/^const (?:readOnly|observing|canWrite|canBeginLiveAction|subscriptionReady|goalHostOnline|liveConversation) = .+$/gm),
+    ...page.match(/^const (?:readOnly|observing|desktopReady|canSendDesktop|canWrite|canBeginLiveAction|subscriptionReady|goalHostOnline|liveConversation) = .+$/gm),
     page.match(/^function isCurrentPage\(\).+$/m)[0],
   ].join('\n');
   const methods=read('// 前台意图只属于','// 只标记用户点击')+
@@ -55,6 +55,28 @@ test('外部执行者只读订阅不会因编辑、回车或点击而申请接�
   assert.equal(t.ui.canWrite.value,false);
   assert.deepEqual(t.requests,[]);
   assert.ok(!t.calls.includes('发送'));
+});
+
+test('电脑末轮完成后可以直接发送，排队或断线时不能接管或重复发',async()=>{
+  const t=fixture();
+  t.context.draftFiles.value=[];
+  Object.assign(t.connection.snapshot,{connectionBackend:'cli',liveReadOnly:true,desktopTurnId:'done',status:'idle',activeTurnId:''});
+  t.ui.onComposerFocus();
+  for(const field of ['syncPaused','desktopQueuePending']) {
+    t.connection.snapshot[field]=true;
+    t.ui.primaryAction();
+    delete t.connection.snapshot[field];
+  }
+  t.connection.connected=false;
+  t.ui.applyComposerEnter();
+  assert.deepEqual(t.calls,[]);
+  t.connection.connected=true;
+  t.ui.primaryAction();
+  t.ui.applyComposerEnter();
+  await flush();
+  assert.equal(t.ui.canWrite.value,false);
+  assert.deepEqual(t.requests,[]);
+  assert.deepEqual(t.calls,['发送']);
 });
 
 test('被动浏览继续显示历史，移除提示和手动打开入口；首次编辑只连接一次',async()=>{

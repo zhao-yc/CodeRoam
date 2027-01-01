@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import { CliAppServer, resolveCli } from '../apps/bridge/cli-app-server.mjs';
 
@@ -8,14 +9,14 @@ export async function checkObserver({executable,home,cwd,request,event,next,host
     await owner.initialize();
     const {thread:{id:threadId}} = await owner.call('thread/start',{cwd});
     const {turn} = await owner.call('turn/start',{threadId,input:[{type:'text',text:'合成的外部执行任务'}]},true);
-    const res = await modelResponse();
-    const id = 'resp_observed';
+    let res = await modelResponse();
+    let id = 'resp_observed';
     res.writeHead(200,{'Content-Type':'text/event-stream'});
     const emit = (type,fields) => res.write('event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n');
     const output = [];
     const message = (phase,text) => {
       const index = output.length;
-      const item = {type:'message',role:'assistant',id:'msg_step_'+index,content:[],phase};
+      const item = {type:'message',role:'assistant',id:'msg_'+id+'_'+index,content:[],phase};
       emit('response.output_item.added',{item,output_index:index});
       emit('response.output_text.delta',{item_id:item.id,output_index:index,content_index:0,delta:text});
       item.content = [{type:'output_text',text}];
@@ -44,8 +45,33 @@ export async function checkObserver({executable,home,cwd,request,event,next,host
     const result = await next(e=>e.type==='event' && e.snapshot?.threadId===threadId && !e.snapshot.activeTurnId &&
       e.snapshot.latestTurn?.status==='completed' && e.snapshot.messages.some(m=>m.text==='外部任务完成'),'外部完成');
     assert.ok(result.snapshot.readOnly && result.snapshot.liveReadOnly);
+    assert.equal(result.snapshot.desktopTurnId,turn.id);
+    const send = {threadId,text:'接续已完成任务',expectedTurnId:turn.id,images:[],attachments:[]};
+    await assert.rejects(request('turn.send',{...send,expectedTurnId:'stale'},host),/THREAD_IN_USE/);
+    const requestId = randomUUID();
+    const added = await request('turn.send',send,{...host,requestId});
+    assert.equal(added.queued,true);
+    assert.deepEqual(await request('turn.send',send,{...host,requestId}),added);
+    await assert.rejects(request('turn.send',send,host),/THREAD_IN_USE/);
+    const queue = await owner.call('thread/queue/list',{threadId});
+    assert.equal(queue.data.length,1);
+    assert.equal(queue.data[0].clientUserMessageId,requestId);
+    assert.equal(queue.data[0].input[0].text,send.text);
+    // 回环测试中由原持有进程模拟桌面取件，手机桥接不能替它启动回合。
+    const second = await owner.call('thread/queue/start',{threadId},true);
+    assert.notEqual(second.turn.id,turn.id);
+    res = await modelResponse();
+    id = 'resp_continued';
+    output.length = 0;
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    emit('response.created',{response:{id,status:'in_progress'}});
+    message('final_answer','续聊完成');
+    emit('response.completed',{response:{id,status:'completed',output}});
+    res.end();
+    const done = await event(s=>s?.threadId===threadId && s.desktopTurnId===second.turn.id,'续聊完成');
+    for (const text of ['外部任务完成',send.text,'续聊完成']) assert.equal(done.snapshot.messages.filter(m=>m.text===text).length,1);
     await request('thread.unwatch',{threadId},host);
-    console.log('通过：'+(host.hostId?'多实例独立目录':'普通启动')+'，外部持有写入权、只读进度、拒绝写入、离开重开及最终回复');
+    console.log('通过：'+(host.hostId?'多实例独立目录':'普通启动')+'，外部持有写入权、只读进度、拒绝干预、离开重开、末轮续聊、去重与原进程取件');
   } finally {
     await owner.close();
   }

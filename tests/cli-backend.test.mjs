@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -29,6 +30,12 @@ function fixture(t,options={}) {
       server.calls.push({method,params});
       if (method==='config/read') return {config:{model:'example',model_reasoning_effort:'medium'}};
       if (method==='model/list') return {data:[{model:'example',inputModalities:server.modes ?? ['text','image']}]};
+      if (method==='thread/queue/list') return {data:server.queue ?? [],nextCursor:null};
+      if (method==='thread/queue/add') {
+        const queuedSubmission = {...params,id:randomUUID()};
+        server.queue = [queuedSubmission];
+        return {queuedSubmission};
+      }
       if (method==='thread/list') return {data:[server.thread]};
       if (method==='thread/turns/list') return {data:[...server.thread.turns].reverse()};
       if (method==='thread/name/set' && server.noName) throw new Error('敏感错误');
@@ -77,6 +84,47 @@ test('CLI 预取只读，已占用时跟随原聊天，拒绝错误归属和写�
   const results = await Promise.all([1,2].map(()=>request('thread.watch',{threadId,activate:true})));
   assert.ok(results.every(r=>r.cliActivated && !r.desktopActivated && r.snapshot.connectionBackend==='cli'));
   assert.equal(server.calls.filter(c=>c.method==='thread/resume').length,2);
+});
+
+test('外部续聊绑定末轮、受限权限和空队列，重放不重复入队',async t=>{
+  const {root,server,request,threadId} = await fixture(t);
+  const file = path.join(root,'state_5.sqlite');
+  const policy = {type:'managed',network:'restricted',file_system:{type:'restricted'}};
+  const configure = network=>{
+    const db = new DatabaseSync(file);
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, cwd TEXT, archived INT, approval_mode TEXT, sandbox_policy TEXT)');
+      db.prepare("INSERT OR REPLACE INTO threads VALUES (?,?,0,'on-request',?)").run(threadId,root,JSON.stringify({...policy,network}));
+    } finally { db.close(); }
+  };
+  server.busy = true;
+  const turn = {id:'done',status:'completed',completedAt:2,items:[]};
+  Object.assign(server.thread,{status:{type:'notLoaded'},turns:[turn]});
+  configure('restricted');
+  const {snapshot} = await request('thread.watch',{threadId});
+  assert.equal(snapshot.desktopTurnId,turn.id);
+  assert.equal((await request('thread.history',{threadId})).snapshot.desktopTurnId,undefined);
+  const params = {threadId,text:'接着说',expectedTurnId:turn.id};
+  const reject = change=>assert.rejects(request('turn.send',{...params,...change}),{code:'THREAD_IN_USE'});
+  await reject({expectedTurnId:'stale'});
+  await reject({attachments:['file']});
+  configure('enabled');
+  await reject();
+  configure('restricted');
+  server.queue = [{id:'existing'}];
+  await reject();
+  server.queue = [];
+  server.thread.turns = [{...turn,id:'another'}];
+  await reject();
+  server.thread.turns = [turn];
+  const extra = {requestId:randomUUID()};
+  const result = await request('turn.send',params,extra);
+  assert.equal(result.queued,true);
+  assert.deepEqual(await request('turn.send',params,extra),result);
+  await reject();
+  assert.equal(server.calls.filter(c=>c.method==='thread/queue/add').length,1);
+  assert.ok(!server.calls.some(c=>['turn/start','thread/queue/start','thread/unsubscribe'].includes(c.method)));
+  assert.equal((await request('thread.watch',{threadId})).snapshot.desktopQueuePending,true);
 });
 
 test('CLI 活动会话无需恢复，更新可见进度，外部停止后消除运行态，离开后停止读取',async t=>{

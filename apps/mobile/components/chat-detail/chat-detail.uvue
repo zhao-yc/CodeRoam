@@ -154,9 +154,9 @@
     <view v-if="composerMenu.length > 0" class="composer-dismiss" @click="closeComposerMenu"></view>
     <view id="composer-dock" class="composer-dock" :class="{ 'composer-menu-open': composerMenu.length > 0 }">
       <goal-card :goal="connection.snapshot?.goal ?? null" :revision="connection.snapshot?.goalRevision ?? 'none'" :disabled="!canWrite || !goalHostOnline || connection.snapshot?.supportsGoalControl != true" :busy="goalBusy" :pending-action="pendingAction" :unavailable-reason="goalUnavailableReason" :open-request="goalOpenRequest" :close-request="goalCloseRequest" :reset-key="pageHostId + ':' + pageThreadId" :content-height="goalContentHeight" @operate="operateGoal" @expanded="goalExpansion" @keyboard="goalKeyboard" />
-      <view v-if="observing" class="connection-notice">
+      <view v-if="observing && !desktopReady" class="connection-notice">
         <app-icon class="meta-icon" :name="hostIcon" :size="14" tone="muted" />
-        <text class="connection-note">{{ !subscriptionReady || !goalHostOnline || liveConversation?.syncPaused == true ? '只读查看 · 等待电脑同步' : '只读查看 · 自动同步电脑端进度' }}</text>
+        <text class="connection-note">{{ !subscriptionReady || !goalHostOnline || liveConversation?.syncPaused == true ? '只读查看 · 等待电脑同步' : liveConversation?.desktopQueuePending == true ? '消息已排队，等待电脑端取件' : '只读查看 · 自动同步电脑端进度' }}</text>
       </view>
       <message-composer v-else :instance-id="composerInstanceId" :reset-key="pageHostId + ':' + pageThreadId" :cursor="mentionCursor" :model-label="modelLabel" :service-tier="composerSettings?.serviceTier ?? ''" :layout-width="props.paneWidth"
         :active="pageVisible" :text="draft" :expanded="composerExpanded" :input-height="composerHeight" :focus="predictionFocus"
@@ -350,6 +350,7 @@ const modelLabel = computed((): string => {
   if (settingsBusy.value) return '正在同步…'
   if (!connection.connected) return '等待连接'
   if (connection.snapshot?.threadId != pageThreadId.value) return '正在加载…'
+  if (connection.snapshot?.liveReadOnly == true && (connection.snapshot?.desktopTurnId ?? '').length > 0) return '跟随电脑端'
   if (connection.snapshot?.readOnly == true) return '历史浏览'
   if (cliConnection.value) return '跟随 CLI'
   if (settings.value == null) return '跟随电脑端'
@@ -571,6 +572,9 @@ const reviewContinueTurnId = computed((): string => reviewContinueTarget(liveCon
 const pendingRetryCommand = computed((): string => connection.pendingCommands.find((entry: PendingCommand): boolean => entry.hostId == pageHostId.value && entry.threadId == pageThreadId.value && entry.method == 'turn.retry')?.id ?? '')
 const retryTurnId = computed((): string => retryTarget(liveConversation.value))
 const canWrite = computed((): boolean => !readOnly.value && !activating.value && subscriptionReady.value && goalHostOnline.value && !busy.value && connection.pendingCommandId.length == 0)
+// 仅放开已结束回合的文本输入，设置、文件、审批与停止仍按只读订阅处理。
+const desktopReady = computed((): boolean => observing.value && liveConversation.value?.connectionBackend == 'cli' && liveConversation.value?.syncPaused != true && liveConversation.value?.desktopQueuePending != true && liveConversation.value?.status == 'idle' && liveConversation.value?.activeTurnId == '' && (liveConversation.value?.desktopTurnId ?? '').length > 0)
+const canSendDesktop = computed((): boolean => desktopReady.value && !activating.value && subscriptionReady.value && goalHostOnline.value && !busy.value && connection.pendingCommandId.length == 0)
 const canBeginLiveAction = computed((): boolean => !observing.value && !busy.value && connection.pendingCommandId.length == 0)
 const interactionScope = computed((): string => JSON.stringify([props.target.cacheNamespace, pageHostId.value, pageThreadId.value]))
 const conversationInteractions = computed((): InteractionSubmission[] => interactionSubmissions.filter((entry: InteractionSubmission): boolean => entry.scope == interactionScope.value))
@@ -1821,7 +1825,9 @@ function checkRetryOutcome() {
 // 仅在明确收到成功响应后清空草稿，未知结果保留并要求先核对。
 function send() {
   const text = draft.value.trim()
-  if ((text.length == 0 && draftImages.value.length == 0 && draftFiles.value.length == 0) || !canWrite.value || imageBusy.value || !filesReady.value) return
+  const desktopTurnId = !canWrite.value && canSendDesktop.value ? liveConversation.value?.desktopTurnId ?? '' : ''
+  if ((text.length == 0 && draftImages.value.length == 0 && draftFiles.value.length == 0) || (!canWrite.value && desktopTurnId.length == 0) || imageBusy.value || !filesReady.value) return
+  if (desktopTurnId.length > 0 && (draftImages.value.length > 0 || draftFiles.value.length > 0 || draftMentions.value.length > 0 || draftPlugins.value.length > 0 || hasMessageChoices(readMessageChoices(pageHostId.value, pageThreadId.value)))) { notify('电脑端续聊仅支持文字，已保留草稿'); return }
   if (draftImages.value.length > 0 && !modelSupportsImages.value) { notify('当前模型不支持图片，请切换模型'); return }
   if (draftImages.value.length > 0 && connection.snapshot?.supportsImages != true) { notify('请先更新电脑连接服务以发送图片'); return }
   if (draftMentions.value.length > 0 && connection.snapshot?.supportsThreadMentions != true) { notify('请更新电脑连接服务后引用聊天'); return }
@@ -1835,7 +1841,7 @@ function send() {
   const steer = messageSendingPreferences.behavior == 'steer' && running
   if (steer && activeTurnId.value.length == 0) { busy.value = false; pendingAction.value = ''; operationError.value = '当前任务状态正在同步，请稍后重新发送'; return }
   const method = steer ? 'turn.steer' : 'turn.send'
-  const queue = messageSendingPreferences.behavior == 'queue' && connection.snapshot?.supportsMessageQueue == true
+  const queue = desktopTurnId.length == 0 && messageSendingPreferences.behavior == 'queue' && connection.snapshot?.supportsMessageQueue == true
   if (!steer && !queue && running) { busy.value = false; pendingAction.value = ''; operationError.value = '请更新电脑连接服务后使用默认排队'; return }
   const choices = { ...readMessageChoices(hostId, threadId) } as MessageChoices
   if (hasMessageChoices(choices) && connection.snapshot?.supportsDirectMessageChoices != true) { busy.value = false; pendingAction.value = ''; operationError.value = '请更新电脑连接服务后发送所选设置，草稿已保留'; return }
@@ -1846,6 +1852,7 @@ function send() {
   if (hasMessageChoices(choices)) params['choices'] = messageChoicesParams(choices)
   if (queue) params['queueAction'] = 'enqueue'
   if (steer) params['expectedTurnId'] = activeTurnId.value
+  if (desktopTurnId.length > 0) params['expectedTurnId'] = desktopTurnId
   // 提交时结束本次编辑，成功清稿后继续保持单行；失败仍可展示保留的草稿。
   clearTimeout(composerBlurTimer); inputFocused.value = false; predictionFocus.value = false
   closeComposerMenu(); uni.hideKeyboard()
@@ -1930,7 +1937,7 @@ function reply(id: string, turnId: string, decision: string) {
 // 目标表单与聊天草稿独立，提交仅使用编辑开始时捕获的目标版本。
 function goalExpansion(value: boolean) { goalExpanded.value = value; if (value) closeComposerMenu() }
 // 聚焦只展开编辑面板并收起目标表单，不采纳或发送预测。
-function onComposerFocus() { if (composerSending.value) return; clearTimeout(composerBlurTimer); inputFocused.value = true; dismissGoal(); if (!canWrite.value) ensureLiveConversation() }
+function onComposerFocus() { if (composerSending.value) return; clearTimeout(composerBlurTimer); inputFocused.value = true; dismissGoal(); if (!canWrite.value && !observing.value) ensureLiveConversation() }
 function goalKeyboard(height: number) { goalViewportHeight.value = uni.getWindowInfo().windowHeight; const resized = Math.max(0, baseWindowHeight - uni.getWindowInfo().windowHeight); keyboardInset.value = height > 0 ? Math.max(0, height - resized) : 0 }
 function operateGoal(action: string, objective: string, revision: string) {
   if (!canWrite.value || !goalHostOnline.value || goalBusy.value || connection.snapshot?.supportsGoalControl != true) return
@@ -1951,7 +1958,7 @@ function operateGoal(action: string, objective: string, revision: string) {
 
 // 主按钮随上下文切换：有草稿发送，空草稿运行中停止。
 const hasSendableDraft = computed((): boolean => draft.value.trim().length > 0 || draftImages.value.length > 0 || draftFiles.value.length > 0)
-const primaryAvailable = computed((): boolean => !waitingToSend.value && !queueEditing.value && !imageBusy.value && filesReady.value && (hasSendableDraft.value ? canBeginLiveAction.value : canWrite.value && draftMentions.value.length == 0 && (activeTurnId.value.length > 0 || canRetryTurn(retryTurnId.value))))
+const primaryAvailable = computed((): boolean => !waitingToSend.value && !queueEditing.value && !imageBusy.value && filesReady.value && (hasSendableDraft.value ? canBeginLiveAction.value || canSendDesktop.value : canWrite.value && draftMentions.value.length == 0 && (activeTurnId.value.length > 0 || canRetryTurn(retryTurnId.value))))
 // 草稿和附件可在同步期间修改。只有原发送意图对应的内容才能继续提交。
 function sendDraftIdentity(): string {
   return JSON.stringify([
@@ -1965,7 +1972,7 @@ function sendDraftIdentity(): string {
 }
 function submitDraft() {
   if (!hasSendableDraft.value || !primaryAvailable.value || !isCurrentPage() || !pageVisible.value || !bridge.foreground) return
-  if (canWrite.value) { send(); return }
+  if (canWrite.value || canSendDesktop.value) { send(); return }
   const scope = liveActionScope()
   const identity = sendDraftIdentity()
   waitingToSend.value = true

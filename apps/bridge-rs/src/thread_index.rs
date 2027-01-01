@@ -174,15 +174,7 @@ fn project_label(cwd: &str) -> &str {
         .unwrap_or("未指定项目")
 }
 
-/// 仅从发现器核对的 CODEX_HOME 读取索引。手机只能提供分页和搜索条件。
-fn query(
-    home: &Path,
-    archived: bool,
-    search: &str,
-    limit: u32,
-    offset: u32,
-    exclude: &str,
-) -> Result<Vec<ThreadSummary>, IndexError> {
+pub(crate) fn open_index(home: &Path) -> Result<Connection, IndexError> {
     if !home.is_absolute() {
         return Err(IndexError::Unavailable);
     }
@@ -202,6 +194,19 @@ fn query(
     )?;
     db.busy_timeout(Duration::from_millis(1500))?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+    Ok(db)
+}
+
+/// 仅从发现器核对的 CODEX_HOME 读取索引。手机只能提供分页和搜索条件。
+fn query(
+    home: &Path,
+    archived: bool,
+    search: &str,
+    limit: u32,
+    offset: u32,
+    exclude: &str,
+) -> Result<Vec<ThreadSummary>, IndexError> {
+    let db = open_index(home)?;
     let columns = {
         let mut columns = db.prepare("PRAGMA table_info(threads)")?;
         columns

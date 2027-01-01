@@ -187,7 +187,7 @@ test('按需操作共享在途只读订阅，激活过程中保留聊天正文',
   assert.equal(f.bridge.syncingThread,'');
 });
 
-test('CLI 只读订阅无需激活，可接收进度和结束状态，写请求不会离开手机',async()=>{
+test('CLI 跟随期间只在末轮结束后接受匹配当前订阅的续聊',async()=>{
   const f=connectedFixture(),opening=f.bridge.openThread('thread');
   const snapshot={...previewSnapshot(),connectionBackend:'cli',readOnly:true,liveReadOnly:true,status:'active',activeTurnId:'t'};
   respond(f,f.sent[0],{snapshot,epoch:'cli',seq:0});
@@ -198,6 +198,14 @@ test('CLI 只读订阅无需激活，可接收进度和结束状态，写请求�
   assert.equal(f.sent.length,1);
   f.bridge.receive(utsObject({type:'event',hostId:'pc',threadId:'thread',epoch:'cli',seq:1,snapshot:{...snapshot,activeTurnId:'',status:'idle'}}));
   assert.equal(f.connection.snapshot.status,'idle');
+  const input={threadId:'thread',text:'续聊',expectedTurnId:'t'};
+  await assert.rejects(f.bridge.request('turn.send',input,true),/只读查看/);
+  f.connection.snapshot.desktopTurnId='t';
+  await assert.rejects(f.bridge.request('turn.send',{...input,expectedTurnId:'old'},true),/只读查看/);
+  const pending=f.bridge.request('turn.send',input,true);
+  assert.equal(f.sent.length,2);
+  respond(f,f.sent[1],{queued:true});
+  assert.equal((await pending).queued,true);
   f.bridge.disconnect();
 });
 

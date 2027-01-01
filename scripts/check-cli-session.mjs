@@ -30,13 +30,16 @@ const pictures = [
 let received;
 let externalReply;
 async function observeExternal(directory,host) {
-  const pending = Promise.withResolvers();
-  externalReply = pending.resolve;
-  const timer = setTimeout(()=>pending.reject(new Error('回环模型未收到外部请求')),16000);
+  let pending = Promise.withResolvers();
+  externalReply = res=>pending.resolve(res);
+  const modelResponse = async ()=>{
+    const timer = setTimeout(()=>pending.reject(new Error('回环模型未收到外部请求')),16000);
+    try { return await pending.promise; }
+    finally { clearTimeout(timer); pending = Promise.withResolvers(); }
+  };
   try {
-    await checkObserver({executable,home:directory,cwd,request,event,next,host,modelResponse:()=>pending.promise});
+    await checkObserver({executable,home:directory,cwd,request,event,next,host,modelResponse});
   } finally {
-    clearTimeout(timer);
     externalReply = null;
   }
 }
@@ -94,7 +97,7 @@ async function next(match,label) {
   throw new Error(label+' 超时，回环请求次数 '+calls);
 }
 async function request(method,params={},extra={}) {
-  const requestId = randomUUID();
+  const requestId = extra.requestId ?? randomUUID();
   phone.send(JSON.stringify({v:1,type:'request',requestId,hostId,method,params,expectedGeneration:generation,...extra}));
   const result = await next(m=>m.type==='response' && m.requestId===requestId,method);
   if (result.error) throw new Error(method+' '+result.error.code);

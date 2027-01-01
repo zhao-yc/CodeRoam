@@ -98,7 +98,7 @@ export class CliAppServer extends EventEmitter {
   }
 
   async initialize() {
-    const result = await this.call('initialize', { clientInfo: { name: 'coderoam_cli', title: 'CodeRoam CLI', version: '0.1.0' } });
+    const result = await this.call('initialize', { capabilities: { experimentalApi:true }, clientInfo: { name: 'coderoam_cli', title: 'CodeRoam CLI', version: '0.1.0' } });
     if (typeof result?.userAgent !== 'string') throw unavailable();
     this.write({ method: 'initialized', params: {} });
     return result;

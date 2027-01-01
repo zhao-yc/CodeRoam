@@ -59,7 +59,7 @@ export class CliConversation {
     this.devices = new Set();
     this.supportsImages = result.supportsImages !== false;
     this.pending = new Map();
-    this.state = { ...cliSummary(thread), turns:(thread.turns ?? []).slice(-60).map(fromTurn),
+    this.state = { ...cliSummary(thread), ...result.continuation, turns:(thread.turns ?? []).slice(-60).map(fromTurn),
       latestThreadSettings:{ model:result.model, effort:result.reasoningEffort, serviceTier:result.serviceTier,
         sandboxPolicy:result.sandbox, approvalPolicy:result.approvalPolicy, approvalsReviewer:result.approvalsReviewer,
         activePermissionProfile:result.activePermissionProfile } };
@@ -94,6 +94,8 @@ export class CliConversation {
     if (this.observing) {
       Object.assign(snapshot,{readOnly:true,liveReadOnly:true,approvals:[],supportsImages:false});
       if (this.paused) Object.assign(snapshot,{syncPaused:true,status:'unknown',activeTurnId:''});
+      else if (!this.current && this.state.desktopQueuePending) snapshot.desktopQueuePending = true;
+      else if (!this.current && this.state.desktopTurnId) snapshot.desktopTurnId = this.state.desktopTurnId;
     }
     return snapshot;
   }

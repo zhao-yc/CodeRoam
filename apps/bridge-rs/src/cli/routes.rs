@@ -196,6 +196,10 @@ impl Instance {
         let observing = session.observer.is_some();
         if read {
             snapshot["liveReadOnly"] = json!(false);
+            if let Some(fields) = snapshot.as_object_mut() {
+                fields.remove("desktopTurnId");
+                fields.remove("desktopQueuePending");
+            }
             snapshot["readOnly"] = json!(true);
             snapshot["approvals"] = json!([]);
         } else {
@@ -270,9 +274,15 @@ impl Instance {
             .get_mut(id)
             .filter(|s| s.devices.contains(&r.device_id))
             .ok_or(MISSING)?;
-        // 即使手机伪造了停止、发送或审批请求，也不能干预外部执行者。
+        // 外部会话只允许带末轮编号的文本续聊，停止、审批、附件和权限选项一律拒绝。
         if session.observer.is_some() {
-            return Err(IN_USE);
+            if r.method != "turn.send" || r.first_message_guard.is_some()
+                || !only(p, &["threadId", "text", "images", "attachments", "expectedTurnId"])
+                || p.get("attachments").is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(IN_USE);
+            }
+            return server.enqueue_continuation(id, r).await;
         }
         match r.method.as_str() {
             "turn.send" => {

@@ -7,6 +7,7 @@ use tokio::{
 };
 
 pub(super) struct Server {
+    pub home: PathBuf,
     child: Child,
     stdin: ChildStdin,
     pub frames: mpsc::Receiver<Value>,
@@ -67,6 +68,7 @@ impl Server {
             }
         });
         let mut server = Self {
+            home: home.to_owned(),
             child,
             stdin,
             frames,
@@ -75,7 +77,7 @@ impl Server {
             sessions: HashMap::new(),
             broken: false,
         };
-        let hello=server.call("initialize",json!({"clientInfo":{"name":"coderoam_cli","title":"CodeRoam CLI","version":env!("CARGO_PKG_VERSION")}})).await?;
+        let hello=server.call("initialize",json!({"capabilities":{"experimentalApi":true},"clientInfo":{"name":"coderoam_cli","title":"CodeRoam CLI","version":env!("CARGO_PKG_VERSION")}})).await?;
         if !hello["userAgent"].is_string()
             || !hello["codexHome"]
                 .as_str()
