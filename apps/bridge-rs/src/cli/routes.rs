@@ -81,6 +81,10 @@ impl Instance {
 
     async fn settings(&mut self, server: &mut Server, p: &Value) -> Result<Value> {
         let cwd = self.project(p)?;
+        let stamp = settings_cache::stamp(&self.home, Path::new(&cwd));
+        if let Some(value) = self.defaults.get(&cwd, &stamp) {
+            return Ok(value);
+        }
         let value = server
             .call("config/read", json!({"cwd":cwd,"includeLayers":false}))
             .await?;
@@ -104,9 +108,11 @@ impl Instance {
                 }
             }
         }
-        Ok(
-            json!({"settings":{"model":model,"effort":effort,"serviceTier":cfg["service_tier"],"mode":"default"},"models":[]}),
-        )
+        let result = json!({"settings":{"model":model,"effort":effort,"serviceTier":cfg["service_tier"],"mode":"default"},"models":[]});
+        if model.is_string() && effort.is_string() {
+            self.defaults.insert(cwd, stamp, result.clone());
+        }
+        Ok(result)
     }
 
     /// 先核对账号和项目归属。预取仅访问历史，正式订阅才申请恢复同一条聊天。

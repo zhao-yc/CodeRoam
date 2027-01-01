@@ -15,6 +15,7 @@ pub(crate) struct PairedConfig {
     pub cli_workspaces: Option<Vec<PathBuf>>,
     pub codex_cli_path: Option<PathBuf>,
     pub background_sync_enabled: Option<bool>,
+    pub new_conversation_settings_cache: Option<SettingsCache>,
     pub relay_url: String,
     pub token: String,
     pub host_id: String,
@@ -23,6 +24,13 @@ pub(crate) struct PairedConfig {
     pub data_path: Option<PathBuf>,
     pub ipc_socket_path: Option<String>,
     pub multi_instance: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SettingsCache {
+    pub ttl_ms: Option<u64>,
+    pub max_entries: Option<usize>,
 }
 
 pub(crate) async fn run_paired(

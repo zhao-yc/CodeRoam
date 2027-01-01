@@ -238,6 +238,8 @@ fn main() -> ExitCode {
             management::manager_restart,
             management::manager_choose_worker,
             management::manager_read_config,
+            management::manager_save_config,
+            management::manager_set_background_sync,
             management::manager_read_logs,
             management::manager_set_startup,
         ])

@@ -104,6 +104,29 @@ pub struct Worker {
     pub identity: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaveInput {
+    expected_revision: String,
+    values: Settings,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Settings {
+    label: String,
+    relay_url: String,
+    multi_instance: bool,
+    new_conversation_settings_cache: Cache,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Cache {
+    ttl_ms: u64,
+    max_entries: u64,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Preferences {
@@ -206,7 +229,61 @@ impl Worker {
         Ok((value, digest(&raw)))
     }
 
-    #[cfg(windows)]
+    /// 仅合并表单白名单。写入前复核托管文件和配对修订号，避免覆盖其他窗口或手工修改。
+    pub fn save(&self, input: SaveInput) -> Result<(Value, String), &'static str> {
+        const CHANGED: &str = "配置已被其他操作修改，请重新读取后保存";
+        const INVALID: &str = "请检查电脑名称、中转地址和缓存范围（最多 24 小时、512 个项目）";
+        const FAILED: &str = "无法保存配对配置，请检查文件权限";
+        let (mut current, revision) = self.pairing()?;
+        if revision != input.expected_revision {
+            return Err(CHANGED);
+        }
+        let mut values = input.values;
+        let cache = &values.new_conversation_settings_cache;
+        if values.label.chars().any(char::is_control)
+            || values.label.trim().is_empty()
+            || values.label.trim().encode_utf16().count() > 80
+            || values.relay_url.chars().any(char::is_control)
+            || !(1..=86_400_000).contains(&cache.ttl_ms)
+            || !(1..=512).contains(&cache.max_entries)
+        {
+            return Err(INVALID);
+        }
+        values.label = values.label.trim().to_owned();
+        values.relay_url = values.relay_url.trim().to_owned();
+        let Value::Object(fields) = serde_json::to_value(values).map_err(|_| INVALID)? else {
+            return Err(INVALID);
+        };
+        current.as_object_mut().ok_or(CONFIG_ERROR)?.extend(fields);
+        let path = &self.paths.bridge_config;
+        let bytes = serde_json::to_vec_pretty(&current).map_err(|_| FAILED)?;
+        let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp).map_err(|_| FAILED)?;
+        let result = (|| {
+            file.write_all(&bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| FAILED)?;
+            drop(file);
+            // 使用和启动时完全相同的地址、协议、实例及本机目录校验。
+            coderoam_bridge::worker::validate_pairing(&temp, &self.paths.project_root)
+                .map_err(|_| INVALID)?;
+            if Worker::read(&self.file)?.revision != self.revision || self.pairing()?.1 != revision
+            {
+                return Err(CHANGED);
+            }
+            replace_pairing(&temp, path).map_err(|_| FAILED)?;
+            Ok((current, digest(&bytes)))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+
     pub fn validate_takeover(&self) -> Result<String, &'static str> {
         let (value, revision) = self.pairing()?;
         coderoam_bridge::worker::validate_pairing(
@@ -219,6 +296,86 @@ impl Worker {
             return Err("找不到原配对的数据目录");
         }
         Ok(revision)
+    }
+}
+
+#[cfg(windows)]
+fn replace_pairing(temp: &Path, path: &Path) -> io::Result<()> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    let wide = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let (target, source) = (wide(path), wide(temp));
+    // 保留原配对文件的访问控制。两个以零结尾的路径在整个系统调用期间有效。
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::ReplaceFileW(
+            target.as_ptr(),
+            source.as_ptr(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_pairing(temp: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(temp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn save_only_edits_allowed_fields_and_rejects_stale_writes() {
+        let root = env::temp_dir().join(format!("coderoam-save-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("worker.json");
+        let pairing = root.join("pair.json");
+        replace(&file, &json!({"entry":root.join("entry"),"bridgeConfig":pairing,"projectRoot":root,"runDirectory":root,"logDirectory":root,"statusFile":root.join("status")})).unwrap();
+        replace(&pairing, &json!({"token":"test-only","hostId":"test-host","relayUrl":"wss://example.com/ws","dataPath":root,"connectionBackend":"desktop","other":42})).unwrap();
+        let worker = Worker::read(&file).unwrap();
+        let revision = worker.pairing().unwrap().1;
+        let mut input = json!({"expectedRevision":revision,"values":{"label":" 测试电脑 ","multiInstance":true,"relayUrl":"wss://example.com/ws","newConversationSettingsCache":{"ttlMs":3600000,"maxEntries":32}}});
+        input["values"]["token"] = json!("forbidden");
+        assert!(serde_json::from_value::<SaveInput>(input.clone()).is_err());
+        input["values"].as_object_mut().unwrap().remove("token");
+        for url in [
+            "ws://example.com",
+            "wss://example.com/?q=1",
+            "wss://user@example.com/",
+        ] {
+            let mut invalid = input.clone();
+            invalid["values"]["relayUrl"] = json!(url);
+            assert!(
+                worker
+                    .save(serde_json::from_value(invalid).unwrap())
+                    .is_err()
+            );
+        }
+        assert_eq!(worker.pairing().unwrap().1, revision);
+        let saved = worker
+            .save(serde_json::from_value(input.clone()).unwrap())
+            .unwrap();
+        assert_eq!(saved, worker.pairing().unwrap());
+        assert_eq!(saved.0["label"], "测试电脑");
+        assert_eq!(saved.0["token"], "test-only");
+        assert_eq!(saved.0["other"], 42);
+        assert_eq!(saved.0["connectionBackend"], "desktop");
+        assert!(worker.save(serde_json::from_value(input).unwrap()).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 }
 

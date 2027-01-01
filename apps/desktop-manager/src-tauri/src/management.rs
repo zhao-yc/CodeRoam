@@ -443,6 +443,7 @@ pub async fn manager_status(app: AppHandle, window: WebviewWindow) -> Result<Val
     };
     Ok(json!({
         "running":process.is_some(), "connected":health.connected,
+        "backgroundSyncEnabled":health.background_sync_enabled,
         "pid":process.and_then(|value| value.bridge_pid), "supervisorPid":process.map(|value| value.pid),
         "version":app.package_info().version.to_string(), "savedRevision":saved, "activeRevision":revision,
         "restartRequired":process.is_some() && revision!=saved, "maintenance":{"pending":health.pending},
@@ -472,7 +473,6 @@ pub async fn manager_restart(app: AppHandle, window: WebviewWindow) -> Result<()
     require_manager(&window)?;
     let state = app.state::<DesktopState>();
     let _operation = state.transition.lock().await;
-    #[cfg(windows)]
     selection(&state)?
         .ok_or(NO_SELECTION)?
         .validate_takeover()?;
@@ -512,7 +512,23 @@ pub async fn manager_choose_worker(
 pub fn manager_read_config(app: AppHandle, window: WebviewWindow) -> Result<Value, &'static str> {
     require_manager(&window)?;
     let selected = selection(&app.state::<DesktopState>())?.ok_or(NO_SELECTION)?;
-    let (config, revision) = selected.pairing()?;
+    config_view(selected.pairing()?)
+}
+
+#[tauri::command]
+pub async fn manager_save_config(
+    app: AppHandle,
+    window: WebviewWindow,
+    input: manager_config::SaveInput,
+) -> Result<Value, &'static str> {
+    require_manager(&window)?;
+    let state = app.state::<DesktopState>();
+    let _operation = state.transition.lock().await;
+    let selected = selection(&state)?.ok_or(NO_SELECTION)?;
+    config_view(selected.save(input)?)
+}
+
+fn config_view((config, revision): (Value, String)) -> Result<Value, &'static str> {
     // 只向页面提供明确列出的配置显示项，凭据和其他配对字段留在本机后台。
     let relay = config["relayUrl"]
         .as_str()
@@ -558,6 +574,25 @@ pub fn manager_read_logs(
 #[derive(Deserialize)]
 pub struct StartupInput {
     enabled: bool,
+}
+
+#[tauri::command]
+pub async fn manager_set_background_sync(
+    app: AppHandle,
+    window: WebviewWindow,
+    input: StartupInput,
+) -> Result<Value, &'static str> {
+    require_manager(&window)?;
+    let state = app.state::<DesktopState>();
+    let _operation = state.transition.lock().await;
+    let mut active = state.worker.lock().await;
+    let running = active.as_mut().ok_or("连接服务未运行")?;
+    running.health = running
+        .worker
+        .set_background_sync(input.enabled)
+        .await
+        .map_err(|_| "未能保存后台数据同步设置")?;
+    Ok(json!({"backgroundSyncEnabled":running.health.background_sync_enabled}))
 }
 
 #[tauri::command]

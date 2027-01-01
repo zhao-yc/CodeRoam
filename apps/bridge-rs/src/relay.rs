@@ -129,7 +129,7 @@ fn relay_url(address: &str) -> Result<Url, RelayError> {
     let url = Url::parse(address).map_err(|_| RelayError::InvalidConfig)?;
     let permitted = match url.scheme() {
         "wss" => url.has_host(),
-        "ws" => matches!(url.host_str(), Some("127.0.0.1" | "localhost")),
+        "ws" => matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")),
         _ => false,
     };
     if !permitted

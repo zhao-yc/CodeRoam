@@ -48,6 +48,9 @@ enum Control {
     },
     Status,
     Health,
+    SetBackgroundSync {
+        enabled: bool,
+    },
     PrepareStop {
         confirmed: bool,
     },
@@ -136,6 +139,7 @@ enum Reply {
     Ready { version: u8, state: ProcessState },
     Status { state: ProcessState },
     Health { value: RuntimeHealth },
+    SettingRejected,
     Prepared { accepted: bool },
 }
 
@@ -143,6 +147,7 @@ enum Reply {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeHealth {
     pub connected: bool,
+    pub background_sync_enabled: Option<bool>,
     pub pending: usize,
     pub instances: Vec<RuntimeInstance>,
 }
@@ -156,6 +161,7 @@ pub struct RuntimeInstance {
 #[derive(Default)]
 struct RuntimeState {
     status: RuntimeHealth,
+    sync_file: Option<PathBuf>,
     draining: bool,
 }
 
@@ -163,6 +169,61 @@ struct RuntimeState {
 pub(crate) struct RuntimeSignals(Arc<Mutex<RuntimeState>>);
 
 impl RuntimeSignals {
+    /// 沿用配对数据目录的独立设置。读取失败时保持暂停，避免无意恢复后台同步。
+    pub(crate) fn init_sync(&self, directory: &Path, default: bool) -> io::Result<()> {
+        let file = directory.join("background-sync.json");
+        let enabled = match file.symlink_metadata() {
+            Ok(meta) if meta.is_file() && meta.len() <= 4096 => std::fs::read(&file)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .is_some_and(|value| value["enabled"] == true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => default,
+            _ => false,
+        };
+        let mut state = self.0.lock().map_err(|_| protocol_error())?;
+        state.sync_file = Some(file);
+        state.status.background_sync_enabled = Some(enabled);
+        Ok(())
+    }
+
+    pub(crate) fn background_enabled(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|s| s.status.background_sync_enabled == Some(true))
+    }
+
+    /// 仅控制通道可以写入。先落盘再通知所有实例，失败时保留原值和现有连接。
+    fn set_background_sync(&self, enabled: bool) -> io::Result<RuntimeHealth> {
+        use std::io::Write;
+        let mut state = self.0.lock().map_err(|_| protocol_error())?;
+        let path = state
+            .sync_file
+            .as_ref()
+            .filter(|_| !state.draining)
+            .ok_or_else(protocol_error)?;
+        if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            return Err(protocol_error());
+        }
+        let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
+        let saved = (|| {
+            write!(file, "{{\"enabled\":{enabled}}}")?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp, path)
+        })();
+        if let Err(e) = saved {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        state.status.background_sync_enabled = Some(enabled);
+        Ok(state.status.clone())
+    }
+
     fn health(&self) -> RuntimeHealth {
         self.0
             .lock()
@@ -358,6 +419,16 @@ impl OwnedWorker {
         }
     }
 
+    pub async fn set_background_sync(&mut self, enabled: bool) -> io::Result<RuntimeHealth> {
+        match self
+            .exchange(Control::SetBackgroundSync { enabled })
+            .await?
+        {
+            Reply::Health { value } if value.background_sync_enabled == Some(enabled) => Ok(value),
+            _ => Err(protocol_error()),
+        }
+    }
+
     pub async fn prepare_stop(&mut self, confirmed: bool) -> io::Result<bool> {
         match self.exchange(Control::PrepareStop { confirmed }).await? {
             Reply::Prepared { accepted } => Ok(accepted),
@@ -549,6 +620,16 @@ async fn worker_loop(
                     None => signals.prepare(confirmed),
                 };
                 send_frame(output, &Reply::Prepared { accepted }).await?;
+            }
+            Ok(Some(Control::SetBackgroundSync { enabled })) => {
+                let changed = match bridge {
+                    Some(child) => child.set_background_sync(enabled).await,
+                    None => signals.set_background_sync(enabled),
+                };
+                let reply = changed
+                    .map(|value| Reply::Health { value })
+                    .unwrap_or(Reply::SettingRejected);
+                send_frame(output, &reply).await?;
             }
             Ok(None | Some(Control::Stop)) => break Ok(()),
             Ok(Some(Control::Hello { .. })) => break Err(protocol_error()),

@@ -1,6 +1,7 @@
 mod config;
 mod conversation;
 mod routes;
+mod settings_cache;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -73,7 +74,8 @@ struct Instance {
     id: String,
     home: PathBuf,
     roots: Option<Vec<PathBuf>>,
-    background: bool,
+    signals: RuntimeSignals,
+    defaults: settings_cache::Defaults,
     journal: Journal,
     outgoing: mpsc::Sender<Output>,
     generation: String,
@@ -92,6 +94,7 @@ impl Instance {
                 _=self.outgoing.closed()=>return,
             };
             if let Ok(mut server) = server {
+                self.defaults.clear();
                 self.generation = Uuid::new_v4().to_string();
                 self.seq = 0;
                 self.viewers.clear();
@@ -176,7 +179,7 @@ impl Instance {
                 .call("thread/unsubscribe", json!({"threadId":id}))
                 .await?;
         }
-        if self.refresh && self.background && !self.viewers.is_empty() {
+        if self.refresh && self.signals.background_enabled() && !self.viewers.is_empty() {
             self.refresh = false;
             if let Ok(mut event) = self.list(server, &json!({})).await {
                 event["v"] = json!(1);
@@ -277,6 +280,7 @@ pub(crate) async fn run(
     let path = config::executable(&cfg)?;
     let root = dir.canonicalize()?;
     let mut primary = Some(Journal::open(&root).await.map_err(io::Error::other)?);
+    signals.init_sync(&root, cfg.background_sync_enabled != Some(false))?;
     let label = format!("{} · CLI", cfg.label.as_deref().unwrap_or("电脑"));
     let mut registry = InstanceRegistry::open(&root, &cfg.host_id, &home, &label)?;
     let (sender, mut out) = mpsc::channel(32);
@@ -302,7 +306,8 @@ pub(crate) async fn run(
             id: who.id.clone(),
             home,
             roots: cfg.cli_workspaces.clone(),
-            background: cfg.background_sync_enabled != Some(false),
+            signals: signals.clone(),
+            defaults: settings_cache::Defaults::new(cfg.new_conversation_settings_cache.as_ref()),
             journal,
             outgoing: sender.clone(),
             generation: String::new(),

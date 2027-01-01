@@ -108,6 +108,17 @@ try {
     const online = m=>m.hosts?.filter(h=>h.online && h.instanceGeneration && h.instanceGeneration!==generation);
     const hosts = online(await next(m=>online(m)?.length===(multiInstance?2:1),'实例上线'));
     generation = hosts.find(h=>h.id===hostId).instanceGeneration;
+    // 本机开关跨守护重启保留。暂停期间继续验收显式订阅、发送和审批。
+    const control = async message => {
+      const answer = once(output,'line',{signal:AbortSignal.timeout(6000)});
+      worker.stdin.write(JSON.stringify(message)+'\n');
+      const reply = JSON.parse((await answer)[0]);
+      assert.equal(reply.type,'health');
+      return reply.value.backgroundSyncEnabled;
+    };
+    assert.equal(await control({type:'health'}), !multiInstance);
+    assert.equal(await control({type:'set_background_sync',enabled:multiInstance}),multiInstance);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root,'background-sync.json'),'utf8')).enabled,multiInstance);
     return hosts.find(h=>h.id!==hostId);
   };
   await connect();
