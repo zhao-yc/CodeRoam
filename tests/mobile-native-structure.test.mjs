@@ -6,6 +6,19 @@ import path from 'node:path';
 import vm from 'node:vm';
 import {stripTypeScriptTypes} from 'node:module';
 
+test('触屏网页的单行和多行输入框在聚焦前已有字号下限，并保留手动缩放',()=>{
+  const html=fs.readFileSync('apps/mobile/index.html','utf8');
+  const viewport=html.match(/<meta name="viewport" content="([^"]+)"/)?.[1];
+  assert.ok(viewport);
+  assert.doesNotMatch(viewport,/user-scalable\s*=\s*(?:no|0)|maximum-scale\s*=/i);
+  const touch=html.match(/@media\s*\(any-pointer:\s*coarse\)\s*\{([^{}]+)\{([^{}]+)\}/);
+  assert.ok(touch);
+  for(const field of ['input','textarea']){
+    assert.ok(touch[1].split(',').map(s=>s.trim()).includes('#app .uni-'+field+'-wrapper'));
+  }
+  assert.match(touch[2],/font-size:\s*max\(16px,\s*1em\)/);
+});
+
 test('历史快照不能直接写入，原会话实时同步后恢复操作',()=>{
   const source=fs.readFileSync('apps/mobile/components/chat-detail/chat-detail.uvue','utf8').match(/^const (?:readOnly|canWrite|subscriptionReady|goalHostOnline|liveConversation) = .+$/gm).join('\n');
   const snapshot={threadId:'thread',readOnly:true};
