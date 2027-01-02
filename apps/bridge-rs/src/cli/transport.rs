@@ -12,7 +12,7 @@ pub(super) struct Server {
     stdin: ChildStdin,
     pub frames: mpsc::Receiver<Value>,
     next: u64,
-    models: Option<Vec<Value>>,
+    pub(super) models: Option<Vec<Value>>,
     pub sessions: HashMap<String, Conversation>,
     pub broken: bool,
 }
@@ -157,7 +157,7 @@ impl Server {
             .and_then(|id| self.sessions.get_mut(id))
             .filter(|s| s.observer.is_none());
         if !f["id"].is_null() {
-            if !session.is_some_and(|s| s.approval(f)) {
+            if !session.is_some_and(|s| s.approval(f) || s.question(f)) {
                 self.write(
                     json!({"id":f["id"],"error":{"code":-32601,"message":"不支持此 CLI 请求"}}),
                 )
@@ -245,6 +245,17 @@ impl Server {
         let raw = a.raw.clone();
         self.write(json!({"id":raw,"result":{"decision":decision}}))
             .await?;
+        self.resolved(id, raw).await
+    }
+
+    pub async fn reply_question(&mut self, id: &str, p: &Value) -> Result<()> {
+        let frame = self.sessions.get_mut(id).ok_or(MISSING)?.answer(p)?;
+        let raw = frame["id"].clone();
+        self.write(frame).await?;
+        self.resolved(id, raw).await
+    }
+
+    async fn resolved(&mut self, id: &str, raw: Value) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let f = self.next_frame(deadline).await?;
@@ -255,7 +266,9 @@ impl Server {
             {
                 return Ok(());
             }
-            if !self.sessions[id].approvals.contains_key(key) {
+            if !self.sessions[id].approvals.values().any(|a| a.raw == raw)
+                && !self.sessions[id].questions.values().any(|q| q.raw == raw)
+            {
                 return Err(UNKNOWN);
             }
         }

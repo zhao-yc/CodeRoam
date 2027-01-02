@@ -1,8 +1,14 @@
+mod attachments;
 mod config;
 mod conversation;
+mod details;
+mod execution;
+mod features;
 mod images;
 mod list_activity;
 mod observer;
+mod plugins;
+mod questions;
 mod routes;
 mod settings_cache;
 #[cfg(test)]
@@ -161,12 +167,15 @@ impl Instance {
 
     async fn flush(&mut self, server: &mut Server) -> Result<()> {
         self.poll_observer(server).await?;
+        server.send_next().await?;
         let mut idle = vec![];
         for (id, s) in &mut server.sessions {
             if s.devices.is_empty()
                 && s.busy.is_none()
                 && s.current().is_none()
                 && s.approvals.is_empty()
+                && s.queue.is_empty()
+                && s.questions.is_empty()
                 && s.touched.elapsed() >= Duration::from_secs(30)
             {
                 idle.push(id.clone());
@@ -187,7 +196,8 @@ impl Instance {
                 .await?;
         }
         // 外部桌面的开始和结束不会通知这个 CLI。只在有人订阅且允许后台同步时补查。
-        if !self.viewers.is_empty() && self.signals.background_enabled()
+        if !self.viewers.is_empty()
+            && self.signals.background_enabled()
             && (self.refresh || self.list_activity.due())
         {
             self.refresh = false;

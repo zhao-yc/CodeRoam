@@ -202,10 +202,8 @@ test('CLI 跟随期间只在末轮结束后接受匹配当前订阅的续聊',as
   await assert.rejects(f.bridge.request('turn.send',input,true),/只读查看/);
   f.connection.snapshot.desktopTurnId='t';
   await assert.rejects(f.bridge.request('turn.send',{...input,expectedTurnId:'old'},true),/只读查看/);
-  const pending=f.bridge.request('turn.send',input,true);
-  assert.equal(f.sent.length,2);
-  respond(f,f.sent[1],{queued:true});
-  assert.equal((await pending).queued,true);
+  await assert.rejects(f.bridge.request('turn.send',input,true),/只读查看/);
+  assert.equal(f.sent.length,1);
   f.bridge.disconnect();
 });
 

@@ -2,7 +2,7 @@ use super::*;
 use crate::journal::{CommandError, CommandPermit, PriorResult, Reservation};
 use tokio::time::Instant;
 
-fn only(v: &Value, allowed: &[&str]) -> bool {
+pub(super) fn only(v: &Value, allowed: &[&str]) -> bool {
     v.as_object()
         .is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())))
 }
@@ -23,7 +23,10 @@ fn list_and_resume_use_current_account_index() {
     let query = listing();
     assert_eq!(query["currentAccountOnly"], true);
     assert_eq!(query["useStateDbOnly"], true);
-    assert_eq!(query["sourceKinds"], json!(["cli","vscode","appServer","unknown"]));
+    assert_eq!(
+        query["sourceKinds"],
+        json!(["cli", "vscode", "appServer", "unknown"])
+    );
 }
 
 impl Instance {
@@ -49,6 +52,12 @@ impl Instance {
                 if let Ok(mut summary) = conversation::summary(row) {
                     if !archived && row["status"]["type"] == "active" {
                         summary["status"] = json!("active");
+                    }
+                    if let Some(flag) = row["id"]
+                        .as_str()
+                        .and_then(|id| features::unread(&page["readStates"][id]))
+                    {
+                        summary["hasUnreadTurn"] = json!(flag);
                     }
                     rows.insert(row["id"].as_str().unwrap().to_owned(), summary);
                 }
@@ -83,15 +92,66 @@ impl Instance {
                     "idle"
                 });
                 row["approvalCount"] = json!(s.approvals.len());
+                row["pendingQuestionCount"] = json!(s.questions.len());
+                row["notificationState"] = s.notifications();
             }
         }
         self.revision += 1;
         Ok(json!({"threads":threads,"revision":self.revision,"catchup":true,"archived":archived}))
     }
 
-    fn project(&self, p: &Value) -> Result<String> {
+    /// 显式目录优先。无配置时结合官方项目目录和同一用户目录的已保存项目，完全离线也可读取原项目。
+    async fn project_list(&mut self, server: &mut Server) -> Result<Value> {
+        if let Some(roots) = self.roots.as_deref() {
+            return config::projects(&self.home, Some(roots));
+        }
+        let mut result = config::projects(&self.home, None)
+            .or_else(|_| config::projects(&self.home, Some(&[])))?;
+        let mut cursor = Value::Null;
+        for _ in 0..20 {
+            let page = match server
+                .call("project/list", json!({"cursor":cursor,"limit":100}))
+                .await
+            {
+                Ok(v) => v,
+                Err(LOST) => return Err(LOST),
+                Err(_) => break,
+            };
+            let Some(rows) = page["data"].as_array() else {
+                break;
+            };
+            for row in rows {
+                let (Some(id), Some(root)) =
+                    (identifier(&row["id"]), row["roots"][0]["path"].as_str())
+                else {
+                    continue;
+                };
+                let path = Path::new(root);
+                if !path.is_absolute() || !path.is_dir() {
+                    continue;
+                }
+                let projects = result["projects"].as_array_mut().ok_or(BAD)?;
+                if projects.iter().any(|v| v["id"] == id || v["cwd"] == root) {
+                    continue;
+                }
+                projects.push(
+                    json!({"id":id,"cwd":root,"label":row["name"].as_str().unwrap_or("项目")}),
+                );
+            }
+            if rows.is_empty() || !page["nextCursor"].is_string() || page["nextCursor"] == cursor {
+                break;
+            }
+            cursor = page["nextCursor"].clone();
+        }
+        if result["selectedProjectId"] == "" && result["projects"][0]["id"].is_string() {
+            result["selectedProjectId"] = result["projects"][0]["id"].clone();
+        }
+        Ok(result)
+    }
+
+    async fn project(&mut self, server: &mut Server, p: &Value) -> Result<String> {
         let id = identifier(&p["projectId"]).ok_or(BAD)?;
-        let list = config::projects(&self.home, self.roots.as_deref())?;
+        let list = self.project_list(server).await?;
         list["projects"]
             .as_array()
             .and_then(|items| items.iter().find(|v| v["id"] == id))
@@ -101,7 +161,7 @@ impl Instance {
     }
 
     async fn settings(&mut self, server: &mut Server, p: &Value) -> Result<Value> {
-        let cwd = self.project(p)?;
+        let cwd = self.project(server, p).await?;
         let stamp = settings_cache::stamp(&self.home, Path::new(&cwd));
         if let Some(value) = self.defaults.get(&cwd, &stamp) {
             return Ok(value);
@@ -119,8 +179,8 @@ impl Instance {
         if !effort.is_string() {
             effort = row["defaultReasoningEffort"].clone();
         }
-        let result = images::settings(
-            &json!({"model":model,"effort":effort,"serviceTier":cfg["service_tier"],"mode":"default"}),
+        let result = server.options(
+            &json!({"model":model,"effort":effort,"serviceTier":cfg["service_tier"].as_str().unwrap_or(""),"mode":"default"}),
             images::supported(&row),
         );
         if model.is_string() && effort.is_string() {
@@ -130,8 +190,13 @@ impl Instance {
     }
 
     /// 先核对账号和项目归属。预取仅访问历史，正式订阅才申请恢复同一条聊天。
-    async fn open(&mut self, server: &mut Server, id: &str, read: bool) -> Result<Conversation> {
-        if server.sessions.len() >= 32 {
+    pub(super) async fn open(
+        &mut self,
+        server: &mut Server,
+        id: &str,
+        read: bool,
+    ) -> Result<Conversation> {
+        if server.sessions.len() >= 32 && !server.sessions.contains_key(id) {
             return Err(BUSY);
         }
         let row = server.indexed_thread(id).await?;
@@ -145,7 +210,7 @@ impl Instance {
                     json!({"threadId":id,"includeTurns":turns.is_none()}),
                 )
                 .await?
-        } else if active {
+        } else if active || list_activity::has_writer(&self.home.join("thread-writer-locks"), id) {
             return server.observe(row, turns).await;
         } else {
             let mut params = json!({"threadId":id});
@@ -172,6 +237,7 @@ impl Instance {
         let mut session = Conversation::new(&result)?;
         if !read {
             session.supports_images = images::supported(&server.model(&result["model"]).await?);
+            session.hydrate(server, &result).await?;
         }
         Ok(session)
     }
@@ -202,12 +268,10 @@ impl Instance {
         let observing = session.observer.is_some();
         if read {
             snapshot["liveReadOnly"] = json!(false);
-            if let Some(fields) = snapshot.as_object_mut() {
-                fields.remove("desktopTurnId");
-                fields.remove("desktopQueuePending");
-            }
             snapshot["readOnly"] = json!(true);
             snapshot["approvals"] = json!([]);
+            snapshot["questionGroups"] = json!([]);
+            snapshot["queuedMessages"] = json!([]);
         } else {
             session.devices.insert(r.device_id.clone());
             session.touched = Instant::now();
@@ -234,7 +298,7 @@ impl Instance {
         if server.sessions.len() >= 32 {
             return Err(BUSY);
         }
-        let cwd = self.project(p)?;
+        let cwd = self.project(server, p).await?;
         let r = server.call("thread/start", json!({"cwd":cwd})).await?;
         let id = thread_id(&r["thread"]["id"]).map_err(|_| UNKNOWN)?;
         let result = json!({"threadId":id});
@@ -249,8 +313,10 @@ impl Instance {
             return Err(UNKNOWN);
         }
         let mut session = Conversation::new(&r).map_err(|_| UNKNOWN)?;
-        session.supports_images = images::supported(&server.model(&r["model"]).await.map_err(|_| UNKNOWN)?);
+        session.supports_images =
+            images::supported(&server.model(&r["model"]).await.map_err(|_| UNKNOWN)?);
         session.needs_guard = true;
+        session.hydrate(server, &r).await.map_err(|_| UNKNOWN)?;
         server.sessions.insert(id.to_owned(), session);
         if let Some(title) = p["title"].as_str() {
             server
@@ -280,63 +346,29 @@ impl Instance {
             .get_mut(id)
             .filter(|s| s.devices.contains(&r.device_id))
             .ok_or(MISSING)?;
-        // 外部会话只允许带末轮编号的文本续聊，停止、审批、附件和权限选项一律拒绝。
+        // 共享历史不转移写入权。旧手机版即使带末轮编号，也不能向原执行者送入消息。
         if session.observer.is_some() {
-            if r.method != "turn.send" || r.first_message_guard.is_some()
-                || !only(p, &["threadId", "text", "images", "attachments", "expectedTurnId"])
-                || p.get("attachments").is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
-            {
-                return Err(IN_USE);
-            }
-            return server.enqueue_continuation(id, r).await;
+            return Err(IN_USE);
         }
         match r.method.as_str() {
-            "turn.send" => {
-                if !only(p, &["threadId", "text", "images", "attachments"])
-                    || p.get("attachments")
-                        .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
-                {
-                    return Err(UNSUPPORTED);
-                }
-                let input = images::input(p, session.supports_images)?;
-                if session.busy.is_some()
-                    || session.current().is_some()
-                    || !session.approvals.is_empty()
-                {
-                    return Err(IN_USE);
-                }
-                if !matches!(
-                    session.permissions["mode"].as_str(),
-                    Some("default" | "auto-review" | "read-only")
-                ) {
-                    return Err(error(
-                        "PERMISSIONS_UNAVAILABLE",
-                        "无法核实受限权限，已保留输入",
-                    ));
-                }
-                if session.needs_guard || r.first_message_guard.is_some() {
-                    let guard = r.first_message_guard.as_ref().ok_or(BAD)?;
-                    if !only(guard, &["permissionRevision", "confirmedFullAccess"])
-                        || !guard["confirmedFullAccess"].is_boolean()
-                        || guard["permissionRevision"] != session.permissions["revision"]
-                    {
-                        return Err(error("PERMISSIONS_CHANGED", "电脑权限已变化，请重新确认"));
-                    }
-                }
-                let response = server
-                    .call(
-                        "turn/start",
-                        json!({"threadId":id,"clientUserMessageId":r.request_id,"input":input}),
-                    )
-                    .await?;
-                let session = server.sessions.get_mut(id).ok_or(UNKNOWN)?;
-                session
-                    .upsert(&response["turn"], false)
-                    .map_err(|_| UNKNOWN)?;
-                session.needs_guard = false;
-                if session.current().is_some() {
-                    session.busy = Some(work);
-                }
+            "turn.send" | "turn.steer" | "turn.retry" => {
+                self.refresh = true;
+                return server.submit(id, r, work).await;
+            }
+            "thread.settings.update" if only(p, &["threadId", "changes"]) => {
+                return server.settings_update(id, &p["changes"]).await;
+            }
+            "question.reply" if only(p, &["threadId", "turnId", "questionGroupId", "answers"]) => {
+                server.reply_question(id, p).await?
+            }
+            "thread.goal.update"
+                if only(p, &["threadId", "expectedRevision", "action", "objective"]) =>
+            {
+                return server.manage_goal(id, p, true).await;
+            }
+            "thread.delete" | "thread.archive" if only(p, &["threadId"]) => {
+                self.refresh = true;
+                return server.remove_thread(id, r.method == "thread.delete").await;
             }
             "turn.stop" => {
                 if !only(p, &["threadId", "expectedTurnId"])
@@ -395,8 +427,102 @@ impl Instance {
                 }
                 Ok(json!({"ok":true}))
             }
-            "projects.list" => config::projects(&self.home, self.roots.as_deref()),
+            "threads.mentions" if only(p, &["search", "offset", "limit", "excludeThreadId"]) => {
+                let limit = p["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
+                let mut query = p.clone();
+                query["limit"] = json!(limit + 2);
+                let list = self.list(server, &query).await?;
+                let mut threads = vec![];
+                for row in list["threads"].as_array().ok_or(BAD)? {
+                    if row["id"] == p["excludeThreadId"] {
+                        continue;
+                    }
+                    let label = row["cwd"]
+                        .as_str()
+                        .and_then(|v| Path::new(v).file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    threads.push(json!({"id":row["id"],"title":row["title"],"projectLabel":label,"updatedAt":row["updatedAt"]}));
+                }
+                let more = threads.len() > limit;
+                threads.truncate(limit);
+                Ok(
+                    json!({"threads":threads,"hasMore":more,"supportsThreadMentions":true,"threadMentionMode":"savedContext"}),
+                )
+            }
+            "thread.create.plugins" if only(p, &["projectId"]) => {
+                let cwd = self.project(server, p).await?;
+                server.plugins(&cwd).await
+            }
+            "thread.plugins.read" if only(p, &["threadId"]) => {
+                let s = server
+                    .sessions
+                    .get(thread_id(&p["threadId"])?)
+                    .filter(|s| s.devices.contains(&r.device_id) && s.observer.is_none())
+                    .ok_or(MISSING)?;
+                let cwd = s.state["cwd"].as_str().ok_or(BAD)?.to_owned();
+                server.plugins(&cwd).await
+            }
+            "projects.list" => self.project_list(server).await,
+            "attachment.begin" | "attachment.chunk" | "attachment.finish" | "attachment.abort" => {
+                let id = thread_id(&p["threadId"])?;
+                let s = server
+                    .sessions
+                    .get_mut(id)
+                    .filter(|s| s.devices.contains(&r.device_id))
+                    .ok_or(MISSING)?;
+                if s.observer.is_some() {
+                    return Err(IN_USE);
+                }
+                s.upload(r)
+            }
             "thread.create.settings" => self.settings(server, p).await,
+            "thread.history"
+                if p.get("executionMessageId").is_some() || p["view"] == "file-report" =>
+            {
+                let id = thread_id(&p["threadId"])?;
+                let s = server
+                    .sessions
+                    .get(id)
+                    .filter(|s| s.devices.contains(&r.device_id))
+                    .ok_or(MISSING)?;
+                if only(p, &["threadId", "executionMessageId"]) {
+                    s.detail(p)
+                } else if only(p, &["threadId", "view", "reportId", "fileId"]) {
+                    s.report(p)
+                } else {
+                    Err(BAD)
+                }
+            }
+            "thread.history"
+                if p["page"] == true
+                    && only(p, &["threadId", "page", "before", "beforeMessageId"]) =>
+            {
+                let id = thread_id(&p["threadId"])?;
+                server
+                    .sessions
+                    .get(id)
+                    .filter(|s| s.devices.contains(&r.device_id))
+                    .ok_or(MISSING)?;
+                server.history_page(id, p).await
+            }
+            "thread.read" | "thread.goal.read" if only(p, &["threadId"]) => {
+                let id = thread_id(&p["threadId"])?;
+                let s = server
+                    .sessions
+                    .get(id)
+                    .filter(|s| s.devices.contains(&r.device_id))
+                    .ok_or(MISSING)?;
+                if s.observer.is_some() {
+                    return Err(IN_USE);
+                }
+                if r.method == "thread.read" {
+                    self.refresh = true;
+                    server.mark_read(id).await
+                } else {
+                    server.manage_goal(id, p, false).await
+                }
+            }
             "thread.history" | "thread.watch" => self.watch(server, r).await,
             "thread.unwatch" => {
                 let id = thread_id(&p["threadId"])?;
@@ -424,10 +550,20 @@ impl Instance {
                 } else if r.method == "thread.permissions.read" {
                     Ok(s.permissions.clone())
                 } else {
-                    Ok(images::settings(&s.settings, s.supports_images))
+                    Ok(server.options(&s.settings, s.supports_images))
                 }
             }
-            "thread.create" | "turn.send" | "turn.stop" | "approval.reply" => {
+            "thread.create"
+            | "turn.send"
+            | "turn.stop"
+            | "approval.reply"
+            | "question.reply"
+            | "turn.retry"
+            | "turn.steer"
+            | "thread.settings.update"
+            | "thread.goal.update"
+            | "thread.archive"
+            | "thread.delete" => {
                 if p.get("firstMessageGuard").is_some() {
                     return Err(BAD);
                 }

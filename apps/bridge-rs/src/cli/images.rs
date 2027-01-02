@@ -39,7 +39,11 @@ pub(super) fn input(p: &Value, supports_images: bool) -> Result<Vec<Value>> {
         _ => return Err(error("BAD_IMAGES", "每次最多发送 3 张图片")),
     };
     let text = p["text"].as_str().ok_or(BAD)?;
-    if text.encode_utf16().count() > 32000 || text.trim().is_empty() && images.is_empty() {
+    if text.encode_utf16().count() > 32000
+        || text.trim().is_empty()
+            && images.is_empty()
+            && !p["attachments"].as_array().is_some_and(|a| !a.is_empty())
+    {
         return Err(BAD);
     }
     if !images.is_empty() && !supports_images {
@@ -101,7 +105,7 @@ pub(super) fn supported(row: &Value) -> bool {
         .is_none_or(|a| a.iter().any(|m| m == "image"))
 }
 
-/// 新聊天表单和首条消息复核共用当前模型的只读选项，不开放模型切换。
+/// 模型目录缺失时仍可读取当前设置并校验图片能力。
 pub(super) fn settings(settings: &Value, supports: bool) -> Value {
     let model = &settings["model"];
     let models = if model.is_string() {

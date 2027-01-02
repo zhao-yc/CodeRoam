@@ -14,6 +14,11 @@ pub(super) struct Conversation {
     pub needs_guard: bool,
     pub dirty: bool,
     pub touched: Instant,
+    pub uploads: HashMap<String, attachments::Upload>,
+    pub questions: HashMap<String, questions::Question>,
+    pub queue: Vec<execution::Queued>,
+    pub goal: Option<Value>,
+    pub unread: Option<bool>,
     pub approvals: HashMap<String, Approval>,
 }
 
@@ -63,14 +68,14 @@ pub(super) fn summary(thread: &Value) -> Result<Value> {
 }
 
 pub(super) fn settings(r: &Value) -> Value {
-    json!({"mode":"default","model":r["model"],"effort":r["reasoningEffort"],"serviceTier":r["serviceTier"]})
+    json!({"mode":"default","model":r["model"],"effort":r["reasoningEffort"],"serviceTier":r["serviceTier"].as_str().unwrap_or("")})
 }
 
 // 图片正文仅保留在当前会话内，不能把本地路径、工具输入输出或模型内部帧传给手机。
 fn visible(item: &Value) -> Option<Value> {
     let id = identifier(&item["id"])?;
     match item["type"].as_str()? {
-        "userMessage" => {
+        "userMessage" | "steeringUserMessage" => {
             let text = item["content"]
                 .as_array()?
                 .iter()
@@ -82,10 +87,10 @@ fn visible(item: &Value) -> Option<Value> {
             let images = images::from_content(item["content"].as_array()?);
             Some(json!({"id":id,"type":"userMessage","content":text,"images":images}))
         }
-        "agentMessage" => Some(
+        "agentMessage" if item["phase"] != "analysis" => Some(
             json!({"id":id,"type":"agentMessage","text":item["text"].as_str().unwrap_or("").chars().take(120000).collect::<String>(),"phase":item["phase"].as_str()}),
         ),
-        _ => None,
+        _ => details::item(item),
     }
 }
 
@@ -116,6 +121,11 @@ impl Conversation {
             needs_guard: false,
             dirty: false,
             touched: Instant::now(),
+            uploads: HashMap::new(),
+            questions: HashMap::new(),
+            queue: vec![],
+            goal: None,
+            unread: None,
             approvals: HashMap::new(),
         };
         if let Some(turns) = r["thread"]["turns"].as_array() {
@@ -144,18 +154,31 @@ impl Conversation {
             .as_array()
             .unwrap()
             .iter()
-            .map(|t| json!({"turnId":t["turnId"],"status":t["status"]}))
+            .map(
+                |t| json!({"turnId":t["turnId"],"status":t["status"],"durationMs":t["durationMs"]}),
+            )
             .collect();
         v["latestTurn"] = json!(turns.last());
         v["turns"] = Value::Array(turns);
         v["connectionBackend"] = json!("cli");
+        self.timeline(&mut v);
+        v["notificationState"] = self.notifications();
+        v["supportsHistoryPages"] = json!(true);
         if let Some(observer) = &self.observer {
             observer.project(&mut v);
             return v;
         }
+        v["questionGroups"] = json!(
+            self.questions
+                .values()
+                .map(|q| &q.group)
+                .collect::<Vec<_>>()
+        );
+        self.features(&mut v);
+        self.execution(&mut v);
         v["permissionSettings"] = self.permissions.clone();
         v["executionSettings"] = self.settings.clone();
-        v["supportsAttachments"] = json!(false);
+        v["supportsAttachments"] = json!(true);
         v["supportsImages"] = json!(self.supports_images);
         v
     }
@@ -178,12 +201,32 @@ impl Conversation {
             turns.last_mut().ok_or(BAD)?
         };
         row["status"] = json!(status);
+        if t["items"].as_array().is_some_and(|a| a.len() > 100) {
+            row["truncated"] = json!(true);
+        }
+        row["durationMs"] = json!(t["durationMs"].as_u64());
         let items = row["items"].as_array_mut().ok_or(BAD)?;
         for item in t["items"].as_array().ok_or(BAD)?.iter().filter_map(visible) {
             push_item(items, item);
         }
+        self.bound_reports();
         self.dirty = true;
         Ok(())
+    }
+
+    // 仅保留最近的差异。大历史超出内存预算时明确返回不完整，不生成少算的报告。
+    fn bound_reports(&mut self) {
+        let mut budget = 4 * crate::file_report::MAX_INPUT_BYTES;
+        for turn in self.state["turns"].as_array_mut().unwrap().iter_mut().rev() {
+            for item in turn["items"].as_array_mut().unwrap().iter_mut().rev() {
+                if let Some(size) = item["reportBytes"].as_u64() {
+                    if size as usize > budget {
+                        item.as_object_mut().unwrap().remove("changes");
+                    }
+                    budget = budget.saturating_sub(size as usize);
+                }
+            }
+        }
     }
 
     pub fn notify(&mut self, method: &str, p: &Value) -> Result<()> {
@@ -193,6 +236,7 @@ impl Conversation {
                 self.upsert(&p["turn"], true)?;
                 let id = &p["turn"]["id"];
                 self.approvals.retain(|_, a| id != &a.turn);
+                self.questions.retain(|_, q| &q.group["turnId"] != id);
                 self.state["requests"]
                     .as_array_mut()
                     .unwrap()
@@ -201,10 +245,15 @@ impl Conversation {
                     self.busy = None;
                 }
             }
+            "thread/readState/changed" => self.unread = features::unread(&p["readState"]),
+            "thread/goal/updated" => self.goal = features::goal(&p["goal"], &self.state["id"]),
+            "thread/goal/cleared" => self.goal = Some(Value::Null),
+            "thread/settings/updated" => self.update_settings(&p["threadSettings"]),
             "thread/name/updated" if p["threadName"].is_string() => {
                 self.state["title"] = p["threadName"].clone()
             }
             "serverRequest/resolved" => {
+                self.questions.retain(|_, q| q.raw != p["requestId"]);
                 self.approvals.retain(|_, a| a.raw != p["requestId"]);
                 self.state["requests"].as_array_mut().unwrap().retain(|r| {
                     r["id"]
@@ -226,6 +275,9 @@ impl Conversation {
                     .rev()
                     .find(|t| t["turnId"] == p["turnId"])
                     .ok_or(BAD)?;
+                if turn["items"].as_array().is_some_and(|a| a.len() >= 100) {
+                    turn["truncated"] = json!(true);
+                }
                 let items = turn["items"].as_array_mut().ok_or(BAD)?;
                 if method == "item/agentMessage/delta" {
                     let id = identifier(&p["itemId"]).ok_or(BAD)?;
@@ -252,6 +304,9 @@ impl Conversation {
                 }
             }
             _ => return Ok(()),
+        }
+        if p["item"]["type"] == "fileChange" {
+            self.bound_reports();
         }
         self.touched = Instant::now();
         self.dirty = true;

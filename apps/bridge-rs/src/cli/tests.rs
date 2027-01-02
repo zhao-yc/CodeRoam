@@ -186,3 +186,56 @@ fn duplicate_home_rejected_only_when_enabled() {
     cfg.multi_instance = Some(true);
     assert!(config::homes(&cfg, &home).is_err());
 }
+
+#[test]
+fn file_reports_split_final_answers_and_only_return_requested_diff() {
+    let mut r = fixture();
+    let edit = |id: &str, path: &str| json!({"id":id,"type":"fileChange","status":"completed","changes":[{"path":path,"diff":"added-line\n","kind":{"type":"add"}}]});
+    let reply =
+        |id: &str| json!({"id":id,"type":"agentMessage","phase":"final_answer","text":"完成"});
+    r["thread"]["turns"][0]["items"] = json!([
+        edit("a", "a.txt"),
+        reply("first"),
+        edit("b", "b.txt"),
+        reply("second")
+    ]);
+    let c = Conversation::new(&r).unwrap();
+    let snap = c.snapshot();
+    assert_eq!(snap["messages"][0]["role"], "tool");
+    assert!(!snap.to_string().contains("added-line"));
+    let report = c.report(&json!({"reportId":"second"})).unwrap();
+    assert_eq!(report["report"]["fileCount"], 1);
+    assert_eq!(report["report"]["additions"], 1);
+    let f = &report["report"]["files"][0];
+    assert!(f["path"].as_str().unwrap().ends_with("b.txt"));
+    assert!(f.get("diffs").is_none());
+    assert!(
+        c.report(&json!({"reportId":"second","fileId":"a.txt"}))
+            .is_err()
+    );
+    let file = c
+        .report(&json!({"reportId":"second","fileId":f["id"]}))
+        .unwrap();
+    assert!(file["file"]["diffs"].to_string().contains("added-line"));
+}
+
+#[test]
+fn questions_require_one_answer_per_id_and_the_original_turn() {
+    let mut c = Conversation::new(&fixture()).unwrap();
+    let mut request = json!({"method":"item/tool/requestUserInput","id":1,"params":{"turnId":"t","questions":[
+        {"id":"q1","question":"第一题","options":[{"label":"甲"}]},{"id":"q2","question":"第二题","options":null}]}});
+    assert!(c.question(&request));
+    assert!(!c.question(&request));
+    let id = c.snapshot()["questionGroups"][0]["id"].clone();
+    let mut p = json!({"turnId":"t","questionGroupId":id,"answers":[{"questionId":"q1","text":"乙"},{"questionId":"q2","text":"自由内容"}]});
+    assert!(c.answer(&p).is_err());
+    p["answers"][0]["text"] = json!("甲");
+    assert_eq!(
+        c.answer(&p).unwrap()["result"]["answers"]["q1"]["answers"][0],
+        "甲"
+    );
+    assert!(c.answer(&p).is_err());
+    request["id"] = json!(2);
+    request["params"]["questions"][0]["isSecret"] = json!(true);
+    assert!(!c.question(&request));
+}

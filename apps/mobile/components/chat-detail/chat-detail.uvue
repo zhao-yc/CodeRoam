@@ -154,18 +154,18 @@
     <view v-if="composerMenu.length > 0" class="composer-dismiss" @click="closeComposerMenu"></view>
     <view id="composer-dock" class="composer-dock" :class="{ 'composer-menu-open': composerMenu.length > 0 }">
       <goal-card :goal="connection.snapshot?.goal ?? null" :revision="connection.snapshot?.goalRevision ?? 'none'" :disabled="!canWrite || !goalHostOnline || connection.snapshot?.supportsGoalControl != true" :busy="goalBusy" :pending-action="pendingAction" :unavailable-reason="goalUnavailableReason" :open-request="goalOpenRequest" :close-request="goalCloseRequest" :reset-key="pageHostId + ':' + pageThreadId" :content-height="goalContentHeight" @operate="operateGoal" @expanded="goalExpansion" @keyboard="goalKeyboard" />
-      <view v-if="observing && !desktopReady" class="connection-notice">
+      <view v-if="observing" class="connection-notice">
         <app-icon class="meta-icon" :name="hostIcon" :size="14" tone="muted" />
-        <text class="connection-note">{{ !subscriptionReady || !goalHostOnline || liveConversation?.syncPaused == true ? '只读查看 · 等待电脑同步' : liveConversation?.desktopQueuePending == true ? '消息已排队，等待电脑端取件' : '只读查看 · 自动同步电脑端进度' }}</text>
+        <text class="connection-note">{{ !subscriptionReady || !goalHostOnline || liveConversation?.syncPaused == true ? '只读查看 · 等待电脑同步' : '只读查看 · 其他进程释放聊天后自动恢复' }}</text>
       </view>
       <message-composer v-else :instance-id="composerInstanceId" :reset-key="pageHostId + ':' + pageThreadId" :cursor="mentionCursor" :model-label="modelLabel" :service-tier="composerSettings?.serviceTier ?? ''" :layout-width="props.paneWidth"
         :active="pageVisible" :text="draft" :expanded="composerExpanded" :input-height="composerHeight" :focus="predictionFocus"
         :images="draftImages" :files="draftFiles" :plugins="draftPlugins" :mentions="draftMentions"
         :disabled="queueEditing" :chips-disabled="!canWrite" :images-disabled="busy || imageBusy || connection.pendingCommandId.length > 0" :files-disabled="busy || connection.pendingCommandId.length > 0"
-        :add-disabled="!canBeginLiveAction || (cliConnection && connection.snapshot?.supportsImages != true)" :primary-disabled="!primaryAvailable" :primary-pending-label="pendingAction == 'send' ? '正在发送' : pendingAction == 'stop' ? '正在停止任务' : pendingAction == 'retry:composer' ? '正在提交重试' : ''"
+        :add-disabled="!canBeginLiveAction || (cliConnection && connection.snapshot?.supportsImages != true && connection.snapshot?.supportsAttachments != true)" :primary-disabled="!primaryAvailable" :primary-pending-label="pendingAction == 'send' ? '正在发送' : pendingAction == 'stop' ? '正在停止任务' : pendingAction == 'retry:composer' ? '正在提交重试' : ''"
         :primary-icon="activeTurnId.length > 0 && draft.trim().length == 0 && draftImages.length == 0 && draftFiles.length == 0 && draftMentions.length == 0 ? 'stop' : 'send'"
         :primary-label="activeTurnId.length > 0 && draft.trim().length == 0 && draftImages.length == 0 && draftFiles.length == 0 && draftMentions.length == 0 ? '停止任务' : '发送指令'"
-        :settings-disabled="!canBeginLiveAction || (subscriptionReady && !readOnly && connection.snapshot?.supportsExecutionSettings != true)" :plan-enabled="planEnabled" :plan-disabled="cliConnection || !canWrite || settingsBusy || activeTurnId.length > 0 || connection.snapshot?.status == 'active'"
+        :settings-disabled="!canBeginLiveAction || (subscriptionReady && !readOnly && connection.snapshot?.supportsExecutionSettings != true)" :plan-enabled="planEnabled" :plan-disabled="(cliConnection && executionSettingsUnavailable) || !canWrite || settingsBusy || activeTurnId.length > 0 || connection.snapshot?.status == 'active'"
         :prediction="composerPlaceholderHidden ? '' : visiblePrediction" :placeholder="composerPlaceholderHidden ? '' : '问问 Codex'"
         :max-content-height="Math.max(144, props.paneHeight - keyboardInset - 300)" :retry-files="true" :retrying-file-ids="retryingFileIds" :retry-disabled="!canBeginLiveAction"
         @input="updateDraft" @focus="onComposerFocus" @blur="onDraftBlur" @linechange="onDraftLineChange" @keyboardheightchange="onKeyboardChange"
@@ -176,14 +176,14 @@
         <template #feedback>
           <text v-if="activating" class="composer-caption">正在连接聊天…</text>
           <text v-if="imageBusy" class="image-processing">正在处理附件…</text>
-          <text v-if="composerExpanded && cliConnection" class="composer-caption">CLI 沿用电脑的模型和权限设置。</text>
+          <text v-if="composerExpanded && cliConnection" class="composer-caption">CLI 沿用本机审批和沙箱设置。</text>
           <text v-else-if="composerExpanded && executionSettingsUnavailable" class="composer-caption">更新电脑连接服务后可选择模型和计划模式</text>
           <text v-if="composerExpanded && pendingSetting.length > 0 && composerMenu.length == 0" class="composer-caption">{{ pendingSetting }}</text>
           <text v-if="composerExpanded && settingsError.length > 0 && composerMenu.length == 0" class="composer-caption">{{ settingsError }}</text>
         </template>
       </message-composer>
     </view>
-      <view v-if="composerMenu.length > 0" class="composer-options-anchor" :style="{ left: menuLeft + 'px', bottom: menuBottom + 'px' }"><composer-options :section="composerMenu" :settings="composerSettings" :models="models" :loading="settingsLoading" :busy="settingsBusy" :pending-choice="settingsBusy ? settingChoice : ''" :error="settingsError" :width="menuWidth" :height="menuHeight" :images-enabled="canWrite && !imageBusy && modelSupportsImages && connection.snapshot?.supportsImages == true && draftImages.length + draftFiles.length < 3" :files-enabled="canWrite && !imageBusy && connection.snapshot?.supportsAttachments == true && draftImages.length + draftFiles.length < 3" :settings-enabled="canWrite && settings != null && connection.snapshot?.supportsExecutionSettings == true" :plan-disabled="activeTurnId.length > 0 || connection.snapshot?.status == 'active'" :images-only="cliConnection" :note="cliConnection ? '每次最多发送 3 张图片' : '附件最多3个；不可用选项需更新电脑连接服务'" @section="changeComposerSection" @action="composerAction" @select="selectSetting" @dismiss="closeComposerMenu" @retry="loadSettings" /></view>
+      <view v-if="composerMenu.length > 0" class="composer-options-anchor" :style="{ left: menuLeft + 'px', bottom: menuBottom + 'px' }"><composer-options :section="composerMenu" :settings="composerSettings" :models="models" :loading="settingsLoading" :busy="settingsBusy" :pending-choice="settingsBusy ? settingChoice : ''" :error="settingsError" :width="menuWidth" :height="menuHeight" :images-enabled="canWrite && !imageBusy && modelSupportsImages && connection.snapshot?.supportsImages == true && draftImages.length + draftFiles.length < 3" :files-enabled="canWrite && !imageBusy && connection.snapshot?.supportsAttachments == true && draftImages.length + draftFiles.length < 3" :settings-enabled="canWrite && settings != null && connection.snapshot?.supportsExecutionSettings == true" :plan-disabled="activeTurnId.length > 0 || connection.snapshot?.status == 'active'" :images-only="cliConnection && connection.snapshot?.supportsAttachments != true" :note="cliConnection && connection.snapshot?.supportsAttachments != true ? '每次最多发送 3 张图片' : '附件最多3个；不可用选项需更新电脑连接服务'" @section="changeComposerSection" @action="composerAction" @select="selectSetting" @dismiss="closeComposerMenu" @retry="loadSettings" /></view>
     <view v-if="keyboardInset == 0" class="bottom-safe-area"></view>
     <view v-if="selectedExecution != null" class="execution-overlay" @click="closeExecution"><view class="execution-sheet" @click.stop><view class="sheet-grip"></view><view class="sheet-header"><text class="sheet-title">{{ selectedExecution?.kind == 'fileChange' ? '文件更改' : '执行详情' }}</text><view class="icon-button action-frame"><app-icon name="close" :size="22" /><button class="action-hitbox" hover-class="action-pressed" aria-label="关闭执行详情" @click="closeExecution"></button></view></view><text class="sheet-caption">命令与输出</text><scroll-view direction="vertical" class="sheet-output"><text v-if="executionDetailLoading" class="sheet-note">正在读取执行详情…</text><view v-if="executionDetailError.length > 0"><text class="sheet-note">{{ executionDetailError }}</text><button @click="readExecutionDetail">重新读取</button></view><text v-if="executionDetailText.length > 0" class="execution-text" selectable>{{ executionDetailText }}</text></scroll-view><text class="sheet-note">仅展示这条记录的详细内容</text><view class="sheet-actions"><view class="sheet-copy action-frame"><app-icon name="copy" :size="18" /><text class="sheet-copy-label">复制记录</text><button class="action-hitbox" hover-class="action-pressed" @click="copyText(executionDetailText)" :disabled="executionDetailLoading || executionDetailText.length == 0" aria-label="复制记录"></button></view></view><view class="bottom-safe-area"></view></view></view>
     <view v-if="actionsVisible" class="menu-overlay" @click="closeActions"><view class="status-spacer"></view><view class="menu-top-space"></view><view class="menu-panel" @click.stop><text class="menu-caption">聊天操作</text>
@@ -350,9 +350,8 @@ const modelLabel = computed((): string => {
   if (settingsBusy.value) return '正在同步…'
   if (!connection.connected) return '等待连接'
   if (connection.snapshot?.threadId != pageThreadId.value) return '正在加载…'
-  if (connection.snapshot?.liveReadOnly == true && (connection.snapshot?.desktopTurnId ?? '').length > 0) return '跟随电脑端'
   if (connection.snapshot?.readOnly == true) return '历史浏览'
-  if (cliConnection.value) return '跟随 CLI'
+  if (cliConnection.value && executionSettingsUnavailable.value) return '跟随 CLI'
   if (settings.value == null) return '跟随电脑端'
   const selected = composerSettings.value ?? settings.value!
   const model = models.value.find((item: ModelOption): boolean => item.id == selected.model)
@@ -573,8 +572,6 @@ const pendingRetryCommand = computed((): string => connection.pendingCommands.fi
 const retryTurnId = computed((): string => retryTarget(liveConversation.value))
 const canWrite = computed((): boolean => !readOnly.value && !activating.value && subscriptionReady.value && goalHostOnline.value && !busy.value && connection.pendingCommandId.length == 0)
 // 仅放开已结束回合的文本输入，设置、文件、审批与停止仍按只读订阅处理。
-const desktopReady = computed((): boolean => observing.value && liveConversation.value?.connectionBackend == 'cli' && liveConversation.value?.syncPaused != true && liveConversation.value?.desktopQueuePending != true && liveConversation.value?.status == 'idle' && liveConversation.value?.activeTurnId == '' && (liveConversation.value?.desktopTurnId ?? '').length > 0)
-const canSendDesktop = computed((): boolean => desktopReady.value && !activating.value && subscriptionReady.value && goalHostOnline.value && !busy.value && connection.pendingCommandId.length == 0)
 const canBeginLiveAction = computed((): boolean => !observing.value && !busy.value && connection.pendingCommandId.length == 0)
 const interactionScope = computed((): string => JSON.stringify([props.target.cacheNamespace, pageHostId.value, pageThreadId.value]))
 const conversationInteractions = computed((): InteractionSubmission[] => interactionSubmissions.filter((entry: InteractionSubmission): boolean => entry.scope == interactionScope.value))
@@ -1825,9 +1822,7 @@ function checkRetryOutcome() {
 // 仅在明确收到成功响应后清空草稿，未知结果保留并要求先核对。
 function send() {
   const text = draft.value.trim()
-  const desktopTurnId = !canWrite.value && canSendDesktop.value ? liveConversation.value?.desktopTurnId ?? '' : ''
-  if ((text.length == 0 && draftImages.value.length == 0 && draftFiles.value.length == 0) || (!canWrite.value && desktopTurnId.length == 0) || imageBusy.value || !filesReady.value) return
-  if (desktopTurnId.length > 0 && (draftImages.value.length > 0 || draftFiles.value.length > 0 || draftMentions.value.length > 0 || draftPlugins.value.length > 0 || hasMessageChoices(readMessageChoices(pageHostId.value, pageThreadId.value)))) { notify('电脑端续聊仅支持文字，已保留草稿'); return }
+  if ((text.length == 0 && draftImages.value.length == 0 && draftFiles.value.length == 0) || !canWrite.value || imageBusy.value || !filesReady.value) return
   if (draftImages.value.length > 0 && !modelSupportsImages.value) { notify('当前模型不支持图片，请切换模型'); return }
   if (draftImages.value.length > 0 && connection.snapshot?.supportsImages != true) { notify('请先更新电脑连接服务以发送图片'); return }
   if (draftMentions.value.length > 0 && connection.snapshot?.supportsThreadMentions != true) { notify('请更新电脑连接服务后引用聊天'); return }
@@ -1841,7 +1836,7 @@ function send() {
   const steer = messageSendingPreferences.behavior == 'steer' && running
   if (steer && activeTurnId.value.length == 0) { busy.value = false; pendingAction.value = ''; operationError.value = '当前任务状态正在同步，请稍后重新发送'; return }
   const method = steer ? 'turn.steer' : 'turn.send'
-  const queue = desktopTurnId.length == 0 && messageSendingPreferences.behavior == 'queue' && connection.snapshot?.supportsMessageQueue == true
+  const queue = messageSendingPreferences.behavior == 'queue' && connection.snapshot?.supportsMessageQueue == true
   if (!steer && !queue && running) { busy.value = false; pendingAction.value = ''; operationError.value = '请更新电脑连接服务后使用默认排队'; return }
   const choices = { ...readMessageChoices(hostId, threadId) } as MessageChoices
   if (hasMessageChoices(choices) && connection.snapshot?.supportsDirectMessageChoices != true) { busy.value = false; pendingAction.value = ''; operationError.value = '请更新电脑连接服务后发送所选设置，草稿已保留'; return }
@@ -1852,7 +1847,6 @@ function send() {
   if (hasMessageChoices(choices)) params['choices'] = messageChoicesParams(choices)
   if (queue) params['queueAction'] = 'enqueue'
   if (steer) params['expectedTurnId'] = activeTurnId.value
-  if (desktopTurnId.length > 0) params['expectedTurnId'] = desktopTurnId
   // 提交时结束本次编辑，成功清稿后继续保持单行；失败仍可展示保留的草稿。
   clearTimeout(composerBlurTimer); inputFocused.value = false; predictionFocus.value = false
   closeComposerMenu(); uni.hideKeyboard()
@@ -1958,7 +1952,7 @@ function operateGoal(action: string, objective: string, revision: string) {
 
 // 主按钮随上下文切换：有草稿发送，空草稿运行中停止。
 const hasSendableDraft = computed((): boolean => draft.value.trim().length > 0 || draftImages.value.length > 0 || draftFiles.value.length > 0)
-const primaryAvailable = computed((): boolean => !waitingToSend.value && !queueEditing.value && !imageBusy.value && filesReady.value && (hasSendableDraft.value ? canBeginLiveAction.value || canSendDesktop.value : canWrite.value && draftMentions.value.length == 0 && (activeTurnId.value.length > 0 || canRetryTurn(retryTurnId.value))))
+const primaryAvailable = computed((): boolean => !waitingToSend.value && !queueEditing.value && !imageBusy.value && filesReady.value && (hasSendableDraft.value ? canBeginLiveAction.value : canWrite.value && draftMentions.value.length == 0 && (activeTurnId.value.length > 0 || canRetryTurn(retryTurnId.value))))
 // 草稿和附件可在同步期间修改。只有原发送意图对应的内容才能继续提交。
 function sendDraftIdentity(): string {
   return JSON.stringify([
@@ -1972,7 +1966,7 @@ function sendDraftIdentity(): string {
 }
 function submitDraft() {
   if (!hasSendableDraft.value || !primaryAvailable.value || !isCurrentPage() || !pageVisible.value || !bridge.foreground) return
-  if (canWrite.value || canSendDesktop.value) { send(); return }
+  if (canWrite.value) { send(); return }
   const scope = liveActionScope()
   const identity = sendDraftIdentity()
   waitingToSend.value = true

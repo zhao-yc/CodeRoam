@@ -534,10 +534,11 @@ test('无法安全新建时优先显示电脑返回的原因，旧创建能力�
 });
 
 /** 普通连接由电脑明确声明，设置读取与首次提交使用实际组件和服务。 */
-async function directComponentFixture() {
+async function directComponentFixture(cli = false) {
   const f = fixture({ component: true });
   f.hooks.set('projects.list', () => ({
-    newConversationMode: 'desktopIpc', supportsNativeNewDraft: false,
+    newConversationMode: cli ? 'cliDirect' : 'desktopIpc', supportsNativeNewDraft: false,
+    connectionBackend: cli ? 'cli' : 'desktop', supportsDirectMessageChoices: cli,
     projects: [{ id: 'project-a', label: '示例项目', cwd: '/example' }], selectedProjectId: 'project-a',
   }));
   f.props.expanded = true;
@@ -557,6 +558,23 @@ test('明确直连能力时读取设置，点击发送才创建聊天并提交�
   assert.deepEqual(f.calls.filter(call => call.write).map(call => call.expectedGeneration), [directGeneration, directGeneration]);
   assert.deepEqual(f.emitted.filter(event => event[0] === 'created'), [['created', directThreadId]]);
   assert.equal(f.direct.value.completedThreadId, '');
+  assert.equal(f.calls.some(call => call.method.startsWith('thread.draft.')), false);
+});
+
+test('CLI 独立新建沿用实例守卫，选择计划模式时仅更新本聊天', async () => {
+  const f = await directComponentFixture(true);
+  assert.equal(f.newConversationMode.value, 'cliDirect');
+  const execution = snapshot('project-a');
+  f.hooks.set('thread.settings.read', () => ({settings:execution.settings, models:execution.models}));
+  f.hooks.set('thread.settings.update', ({changes}) => {
+    assert.equal(changes.mode,'plan');
+    execution.settings = {...execution.settings,...changes};
+    return {ok:true,settings:execution.settings,models:execution.models};
+  });
+  f.draft.value.input.text = '合成 CLI 消息';
+  f.draft.value.choices.mode = 'plan';
+  await f.send();
+  assert.deepEqual(f.calls.filter(call => call.write).map(call => call.method), ['thread.create', 'thread.settings.update', 'turn.send']);
   assert.equal(f.calls.some(call => call.method.startsWith('thread.draft.')), false);
 });
 

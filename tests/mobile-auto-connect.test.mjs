@@ -57,7 +57,7 @@ test('外部执行者只读订阅不会因编辑、回车或点击而申请接�
   assert.ok(!t.calls.includes('发送'));
 });
 
-test('电脑末轮完成后可以直接发送，排队或断线时不能接管或重复发',async()=>{
+test('外部持锁期间即使旧快照包含末轮编号也不能发送',async()=>{
   const t=fixture();
   t.context.draftFiles.value=[];
   Object.assign(t.connection.snapshot,{connectionBackend:'cli',liveReadOnly:true,desktopTurnId:'done',status:'idle',activeTurnId:''});
@@ -76,7 +76,7 @@ test('电脑末轮完成后可以直接发送，排队或断线时不能接管�
   await flush();
   assert.equal(t.ui.canWrite.value,false);
   assert.deepEqual(t.requests,[]);
-  assert.deepEqual(t.calls,['发送']);
+  assert.deepEqual(t.calls,[]);
 });
 
 test('被动浏览继续显示历史，移除提示和手动打开入口；首次编辑只连接一次',async()=>{

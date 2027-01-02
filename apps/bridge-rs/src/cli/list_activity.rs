@@ -27,7 +27,7 @@ impl Watch {
 }
 
 /// 文件本身可在退出后留存。只确认已有的独占写锁，不新建锁文件或申请会话写入权。
-fn has_writer(dir: &Path, id: &str) -> bool {
+pub(super) fn has_writer(dir: &Path, id: &str) -> bool {
     let path = dir.join(format!("{id}.lock"));
     if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return false;

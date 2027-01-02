@@ -1,12 +1,10 @@
 use super::*;
 use tokio::time::Instant;
 
-/// 外部进程持有写入权。手机可跟随进度，只有核实末轮已结束后才可向官方队列提交文本。
+/// 只读观察共享历史。任务完成与释放写入权是两个事件，不能以空闲作为可写依据。
 #[derive(PartialEq, Eq)]
 pub(super) struct Observer {
     paused: bool,
-    ready: Option<String>,
-    queued: bool,
     activity: &'static str,
 }
 
@@ -23,10 +21,6 @@ impl Observer {
             v["activeTurnId"] = json!("");
         } else if v["status"] == "active" {
             v["activity"] = json!(self.activity);
-        } else if self.queued {
-            v["desktopQueuePending"] = json!(true);
-        } else if let Some(id) = &self.ready {
-            v["desktopTurnId"] = json!(id);
         }
     }
 }
@@ -59,112 +53,7 @@ fn progress(thread: &mut Value) -> &'static str {
     }
 }
 
-/// 只读核对当前实例保存的权限，不向手机返回目录授权详情。未知沙箱继续只读。
-fn restricted(home: &Path, id: &str, cwd: &str) -> bool {
-    let Ok(db) = crate::thread_index::open_index(home) else {
-        return false;
-    };
-    let Ok((dir, raw)) = db.query_row(
-        "SELECT cwd,sandbox_policy FROM threads WHERE id=?1 AND archived=0 AND approval_mode='on-request'",
-        [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))
-    ) else {return false};
-    let Ok(policy) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    config::same(Path::new(cwd), Path::new(&dir))
-        && policy["type"] == "managed"
-        && policy["file_system"]["type"] == "restricted"
-        && policy["network"] == "restricted"
-}
-
 impl Server {
-    /// 只探测一项，不把队列里的其他草稿或参数带到手机。旧 CLI 仍能正常查看进度。
-    async fn continuation(&mut self, row: &Value) -> Result<(Option<String>, bool)> {
-        let Some(last) = row["turns"].as_array().and_then(|a| a.last()) else {
-            return Ok((None, false));
-        };
-        let Some(turn) = identifier(&last["id"]) else {
-            return Err(BAD);
-        };
-        let id = thread_id(&row["id"])?;
-        if !matches!(row["status"]["type"].as_str(), Some("notLoaded" | "idle"))
-            || !matches!(
-                last["status"].as_str(),
-                Some("completed" | "failed" | "interrupted")
-            )
-            || !last["completedAt"].is_number()
-            || !restricted(&self.home, id, row["cwd"].as_str().ok_or(BAD)?)
-        {
-            return Ok((None, false));
-        }
-        match self
-            .call("thread/queue/list", json!({"threadId":id,"limit":1}))
-            .await
-        {
-            Ok(page)
-                if page["data"].as_array().is_some_and(Vec::is_empty)
-                    && page["nextCursor"].is_null() =>
-            {
-                Ok((Some(turn.to_owned()), false))
-            }
-            Ok(page) if page["data"].as_array().is_some_and(|rows| !rows.is_empty()) => {
-                Ok((None, true))
-            }
-            Err(LOST) => Err(LOST),
-            _ => Ok((None, false)),
-        }
-    }
-
-    /// 入队前重新核实账号、目录、最新回合、权限和队列。写入只做一次，取件交给原桌面。
-    pub(super) async fn enqueue_continuation(
-        &mut self,
-        id: &str,
-        r: &RelayRequest,
-    ) -> Result<Value> {
-        let p = &r.params;
-        let expected = identifier(&p["expectedTurnId"]).ok_or(IN_USE)?;
-        let eligible = |s: &Conversation| {
-            s.current().is_none()
-                && s.observer
-                    .as_ref()
-                    .is_some_and(|o| !o.paused && o.ready.as_deref() == Some(expected))
-        };
-        if !eligible(&self.sessions[id]) {
-            return Err(IN_USE);
-        }
-        let input = images::input(p, false)?;
-        let row = self.indexed_thread(id).await?;
-        if row["cwd"] != self.sessions[id].state["cwd"] {
-            return Err(CHANGED);
-        }
-        let turns = self.recent_turns(id, 1).await?;
-        let fresh = self.observe(row, turns).await?;
-        if !eligible(&fresh) {
-            return Err(IN_USE);
-        }
-        let reply = self
-            .call(
-                "thread/queue/add",
-                json!({"threadId":id,"clientUserMessageId":r.request_id,"input":input}),
-            )
-            .await?;
-        let session = self.sessions.get_mut(id).ok_or(UNKNOWN)?;
-        let observer = session.observer.as_mut().ok_or(UNKNOWN)?;
-        observer.ready = None;
-        observer.queued = true;
-        session.dirty = true;
-        let item = &reply["queuedSubmission"];
-        if identifier(&item["id"]).is_none()
-            || item["clientUserMessageId"] != r.request_id
-            || item["input"].as_array().map(Vec::len) != Some(1)
-            || item["input"][0]["type"] != "text"
-            || item["input"][0]["text"] != p["text"]
-        {
-            return Err(UNKNOWN);
-        }
-        Ok(json!({"ok":true,"queued":true,"commandId":r.request_id}))
-    }
-
     /// 每次读取前用当前实例、当前账号的索引验证唯一归属，不接受手机指定的目录。
     pub(super) async fn indexed_thread(&mut self, id: &str) -> Result<Value> {
         let mut query = routes::listing();
@@ -221,14 +110,11 @@ impl Server {
             return Err(BAD);
         }
         let activity = progress(&mut row);
-        let (ready, queued) = self.continuation(&row).await?;
         let mut result = json!({});
         result["thread"] = row;
         let mut session = Conversation::new(&result)?;
         session.observer = Some(Observer {
             paused: false,
-            ready,
-            queued,
             activity,
         });
         session.dirty = false;
@@ -283,20 +169,27 @@ impl Instance {
             .filter(|(_, s)| s.observer.is_some() && !s.devices.is_empty())
             .filter(|(_, s)| {
                 s.touched.elapsed()
-                    >= Duration::from_secs(
-                        if s.current().is_some() || s.observer.as_ref().is_some_and(|o| o.queued) {
-                            1
-                        } else {
-                            3
-                        },
-                    )
+                    >= Duration::from_secs(if s.current().is_some() { 1 } else { 3 })
             })
             .min_by_key(|(_, s)| s.touched)
             .map(|(id, _)| id.clone());
         let Some(id) = next else {
             return Ok(());
         };
-        let result = server.refresh_observer(&id).await;
+        // 锁探测只用来减少冲突请求。必须由本实例 thread/resume 成功后才能恢复发送。
+        let mut result = server.refresh_observer(&id).await;
+        if result.as_ref().is_ok_and(|(s, _)| s.current().is_none())
+            && !list_activity::has_writer(&self.home.join("thread-writer-locks"), &id)
+        {
+            match self.open(server, &id, false).await {
+                Ok(mut owned) if owned.observer.is_none() => {
+                    owned.dirty = true;
+                    result = Ok((owned, true));
+                }
+                Err(e @ (MISSING | CHANGED | LOST)) => result = Err(e),
+                _ => {}
+            }
+        }
         let s = server.sessions.get_mut(&id).ok_or(MISSING)?;
         match result {
             Ok((mut fresh, changed)) => {

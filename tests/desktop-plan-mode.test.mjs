@@ -30,7 +30,7 @@ function page(){
  return {context,pending,calls,settled,notices,...context.f,desktop(value){context.connection.snapshot={...context.connection.snapshot,executionSettings:setting(value)};watchers[0].changed();}};
 }
 
-test('外部续聊使用已结束的末轮编号，拒绝静默丢弃附件，不创建普通队列命令',()=>{
+test('外部持锁时文字和附件都不允许代发',()=>{
  const {context,calls,notices}=page();
  context.canWrite.value=false;
  context.canSendDesktop={value:true};
@@ -38,10 +38,9 @@ test('外部续聊使用已结束的末轮编号，拒绝静默丢弃附件，�
  context.draftFiles.value=[{id:'file'}];
  context.send();
  assert.equal(calls.length,0);
- assert.match(notices[0],/仅支持文字/);
  context.draftFiles.value=[];
  context.send();
- assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{method:'turn.send',params:{threadId:'thread',text:'正文',images:[],attachments:[],expectedTurnId:'finished'},write:true}]);
+ assert.equal(calls.length,0);
 });
 
 test('旧消费缓存不参与显示，默认排队不修改模式，任务完成后仍以桌面为准',async()=>{

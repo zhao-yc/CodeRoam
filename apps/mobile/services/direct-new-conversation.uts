@@ -91,11 +91,12 @@ function directPath(value: string): string {
 }
 
 // 重试或核对时重新读取所选项目，禁止把旧会话绑定到已切换目录的同名项目。
-async function directProject(draft: NewDraft, target: DirectTarget, requireThreadMentions: boolean = false): Promise<NewProject> {
+async function directProject(draft: NewDraft, target: DirectTarget, requireThreadMentions: boolean = false, expectedMode: string = ''): Promise<NewProject> {
   assertDirectTarget(target)
   const result = await bridge.request('projects.list', {})
   assertDirectTarget(target)
-  if (result.getString('newConversationMode') != 'desktopIpc') throw new Error('所选电脑的普通连接模式已变化，请重新读取项目')
+  const mode = result.getString('newConversationMode') ?? ''
+  if ((mode != 'desktopIpc' && mode != 'cliDirect') || (mode == 'cliDirect' && result.getString('connectionBackend') != 'cli') || (expectedMode.length > 0 && expectedMode != mode)) throw new Error('所选电脑的普通连接模式已变化，请重新读取项目')
   if (requireThreadMentions && result.getBoolean('supportsNewChatMentions') != true) throw new Error('当前电脑连接方式暂不支持随新聊天发送聊天引用，输入和引用已保留')
   const projects = JSON.parse<NewProject[]>(JSON.stringify(result['projects'])) ?? [] as NewProject[]
   const project = projects.find((item: NewProject): boolean => item.id == draft.projectId)
@@ -265,7 +266,7 @@ async function uploadDirectFile(target: DirectTarget, state: DirectNewConversati
 }
 
 // 单实例普通启动：先建空会话，再由原桌面接管并发送。未知步骤只核对，禁止自动重放。
-export async function sendDirectNewConversation(draft: NewDraft, progress: (message: string) => void): Promise<string> {
+export async function sendDirectNewConversation(draft: NewDraft, progress: (message: string) => void, mode: string = 'desktopIpc'): Promise<string> {
   const state = directNewConversationState(draft)
   if (state.busy) throw new Error('正在提交，请勿重复发送')
   const target = directTarget(draft)
@@ -283,7 +284,7 @@ export async function sendDirectNewConversation(draft: NewDraft, progress: (mess
   if (submission.choices.permissionMode == 'full-access' && submission.choices.confirmedFullAccess != true) throw new Error('请先确认电脑完整访问权限')
   state.busy = true; state.error = ''
   try {
-    const project = await directProject(draft, target, submission.threadMentionIds.length > 0)
+    const project = await directProject(draft, target, submission.threadMentionIds.length > 0, mode)
     if (state.threadId.length == 0) {
       progress('正在创建聊天…')
       const title = submission.text.split('\n')[0].slice(0, 60)

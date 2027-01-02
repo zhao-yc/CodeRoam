@@ -20,14 +20,107 @@ assert.ok(fs.statSync(backend).isFile(), '请先编译 Rust 后台程序');
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'coderoam-cli-'));
 const home = path.join(root,'home'), cwd = path.join(root,'workspace');
 fs.mkdirSync(home); fs.mkdirSync(cwd);
-let calls = 0;
+let calls = 0, scenario = '', finishHeld;
+// 将每种写操作限定在本次新建的合成会话里，两种启动方式复用相同的断言。
+async function checkFeatures(projectId,host={}) {
+  const call=(method,p={},extra={})=>request(method,p,{...host,...extra});
+  const {threadId}=await call('thread.create',{projectId,title:'独立操作测试'});
+  const run=(method,p={},extra={})=>call(method,{threadId,...p},extra);
+  const wait=(match,label)=>event(s=>s.threadId===threadId&&match(s),label);
+  const projects=await call('projects.list');
+  assert.equal(projects.newConversationMode,'cliDirect');
+  assert.equal(projects.connectionBackend,'cli');
+  const initial=(await run('thread.watch')).snapshot;
+  for (const flag of ['supportsTurnRetry','supportsMessageQueue','supportsHistoryPages','supportsExecutionSettings']) assert.equal(initial[flag],true,flag);
+  const guard={firstMessageGuard:{permissionRevision:initial.permissionSettings.revision,confirmedFullAccess:false}};
+  await assert.rejects(run('thread.settings.update',{changes:{sandbox:'danger-full-access'}}),/BAD/);
+  const settings=await run('thread.settings.update',{changes:{mode:'plan'}});
+  assert.equal(settings.settings.mode,'plan');
+  assert.equal((await run('thread.plugins.read')).supportsPluginSelection,true);
+  await assert.rejects(run('turn.send',{text:'失效插件',pluginIds:['not-installed-example']},guard),/PLUGIN_UNAVAILABLE/);
+  const refs=await call('threads.mentions',{excludeThreadId:threadId,limit:10});
+  const selected=refs.threads.find(t=>t.id!==threadId);
+  assert.ok(selected);
+  await assert.rejects(run('turn.send',{text:'不可自引',threadMentionIds:[threadId]},guard),/THREAD_MENTION_SELF/);
+  const uploadId=randomUUID();
+  const data=Buffer.from('sample').toString('base64');
+  await assert.rejects(run('attachment.begin',{uploadId,name:'../escape.txt',size:6}),/BAD_/);
+  await run('attachment.begin',{uploadId,name:'sample.txt',size:6});
+  await assert.rejects(run('attachment.chunk',{uploadId,data,index:1}),/BAD_/);
+  await run('attachment.chunk',{uploadId,data,index:0});
+  await run('attachment.finish',{uploadId});
+  scenario='question';
+  await run('turn.send',{text:'计划测试',threadMentionIds:[selected.id],attachments:[uploadId]},guard);
+  const group=(await wait(s=>s.questionGroups.length,'原生提问')).snapshot.questionGroups[0];
+  assert.ok(modelSawReference&&modelSawFile);
+  const files=fs.readdirSync(path.join(cwd,'.codex-attachments'),{recursive:true}).filter(name=>name.endsWith('sample.txt'));
+  assert.ok(files.length);
+  assert.equal(fs.readFileSync(path.join(cwd,'.codex-attachments',files.at(-1)),'utf8'),'sample');
+  assert.equal(group.kind,'native');
+  const answer={questionGroupId:group.id,turnId:group.turnId,answers:[{questionId:'choice',text:'甲'}]};
+  await assert.rejects(run('question.reply',{...answer,turnId:'old'}),/STALE_QUESTION/);
+  await run('question.reply',answer);
+  await wait(s=>!s.activeTurnId&&!s.questionGroups.length&&s.messages.some(m=>m.text==='合成回复'),'问题解决');
+  await run('thread.settings.update',{changes:{mode:'default'}});
+  frames.length=0;
+  scenario='hold';
+  await run('turn.send',{text:'开始验证队列',choices:{mode:'default'}});
+  const expectedTurnId=(await wait(s=>s.activeTurnId,'忙时操作')).snapshot.activeTurnId;
+  await assert.rejects(run('turn.steer',{text:'错误回合',expectedTurnId:'old'}),/STALE_TURN/);
+  const options = await run('thread.settings.read');
+  const available = options.models.find(m=>m.id===options.settings.model)?.efforts ?? [];
+  if (available.length) await run('thread.settings.update',{changes:{effort:available[0]}});
+  else await assert.rejects(run('thread.settings.update',{changes:{effort:'invalid'}}),/BAD_PARAMS/);
+  const enqueue=text=>run('turn.send',{text,queueAction:'enqueue'});
+  const first=await enqueue('先取回');
+  assert.equal(first.queued,true);
+  const edit=await run('turn.send',{queueAction:'edit',queueId:first.queueId});
+  assert.equal(edit.draft.text,'先取回');
+  await run('turn.send',{queueAction:'cancel',queueId:first.queueId});
+  await enqueue('自动开始');
+  await run('turn.steer',{text:'同轮追加',expectedTurnId});
+  await wait(s=>s.queuedMessages.length===1,'显示等待消息');
+  assert.ok(finishHeld);
+  finishHeld();
+  await wait(s=>!s.activeTurnId&&!s.queuedMessages.length&&s.messages.some(m=>m.text==='自动开始'),'自动开始后完成');
+  frames.length=0;
+  scenario='failure';
+  await run('turn.send',{text:'测试失败重试'});
+  const failed=(await wait(s=>s.latestTurn?.status==='failed','失败回合')).snapshot.latestTurn.turnId;
+  await assert.rejects(run('turn.retry',{expectedTurnId:'old'}),/STALE_TURN/);
+  await run('turn.retry',{expectedTurnId:failed});
+  await wait(s=>s.latestTurn?.status==='completed'&&s.latestTurn.turnId!==failed,'重试成功');
+  const page=await run('thread.history',{page:true,before:'',beforeMessageId:''});
+  assert.ok(page.messages.some(m=>m.text==='自动开始'));
+  assert.equal((await run('thread.read')).read,true);
+  const g=await run('thread.goal.read');
+  assert.equal(g.goalRevision,'none');
+  const created=await run('thread.goal.update',{action:'create',objective:'合成测试',expectedRevision:g.goalRevision});
+  await assert.rejects(run('thread.goal.update',{action:'clear',expectedRevision:'none'}),/GOAL_CHANGED/);
+  await run('thread.goal.update',{action:'clear',expectedRevision:created.goalRevision});
+  assert.equal((await run('thread.goal.read')).goal,null);
+  console.log('通过：'+(host.hostId?'双实例':'普通启动')+'，计划、原生问题、追加、排队与撤回、重试、历史、已读、目标版本检查');
+  const method=host.hostId?'thread.delete':'thread.archive';
+  // 目标激活会触发新回合，清除目标后也须等到该回合真正完成。
+  for(let i=0;i<40;i++){
+    await delay(200);
+    if ((await run('thread.watch')).snapshot.status==='idle') break;
+  }
+  const receipt=await run(method);
+  assert.equal(receipt.threadId,threadId);
+  if (host.hostId) assert.deepEqual(receipt.deletedThreadIds,[threadId]);
+  else assert.equal(receipt.archived,true);
+  assert.ok(!(await call('threads.list')).threads.some(t=>t.id===threadId));
+  console.log('通过：合成聊天'+(host.hostId?'删除':'归档'));
+}
+
 // 三张不同的合成色块。检查模型实际收到的最后一条用户输入，避免只看手机回显而漏掉丢图。
 const pictures = [
   'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAEElEQVR4nGNgGAWjYBTAAAADEAABPywr7AAAAABJRU5ErkJggg==',
   'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFElEQVR4nGP4TyJgGNUwqmH4agAAr639H708R/EAAAAASUVORK5CYII=',
   'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFElEQVR4nGOoJxEwjGoY1TB8NQAAjTl9EJLDg8QAAAAASUVORK5CYII=',
 ].map(body=>'data:image/png;base64,'+body);
-let received;
+let received,modelSawReference=false,modelSawFile=false;
 let externalReply;
 async function observeExternal(directory,host) {
   let pending = Promise.withResolvers();
@@ -47,16 +140,26 @@ const model = http.createServer(async (req,res) => {
   if (req.method !== 'POST' || !req.url.endsWith('/responses')) {res.writeHead(404).end(); return;}
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
-  const last = JSON.parse(Buffer.concat(chunks)).input.findLast(i=>i.role==='user');
+  const body=JSON.parse(Buffer.concat(chunks));
+  if(scenario==='question'){
+    const input=JSON.stringify(body.input);
+    modelSawReference=input.includes('saved_chat') && input.includes('thread://');
+    modelSawFile=input.includes('sample.txt');
+  }
+  const last = body.input.findLast(i=>i.role==='user');
   received = last?.content.filter(i=>i.type==='input_image').map(i=>i.image_url);
   if (externalReply) { externalReply(res); return; }
+  const action=scenario;scenario='';
+  if(action==='failure'){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{message:'合成测试失败',type:'invalid_request_error'}}));return;}
   const n = ++calls, id = 'resp_' + n;
   res.writeHead(200,{'Content-Type':'text/event-stream'});
   const emit = (type,fields) => res.write('event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n');
   emit('response.created',{response:{id,status:'in_progress'}});
   if (n===2) return;
   // 只测试拒绝。若 CLI 未要求确认，这条合成指令也仅打印固定文本。
-  const item = n===3 ? {type:'function_call',id:'fc_3',call_id:'safe_call',name:'exec_command',
+  if(action==='hold') await new Promise(resolve=>{finishHeld=resolve;});
+  const item = action==='question' ? {type:'function_call',id:'fc_q',call_id:'question_demo',name:'request_user_input',
+    arguments:JSON.stringify({questions:[{header:'选项',id:'choice',question:'请选择合成样例',options:[{label:'甲',description:'第一项'},{label:'乙',description:'第二项'}]}]})} : n===3 ? {type:'function_call',id:'fc_3',call_id:'safe_call',name:'exec_command',
     arguments:JSON.stringify({cmd:'echo coderoam-check',sandbox_permissions:'require_escalated',justification:'是否进行合成输出测试？'})} :
     {type:'message',role:'assistant',id:'msg_'+n,content:[],phase:'final_answer'};
   emit('response.output_item.added',{item,output_index:0});
@@ -167,7 +270,7 @@ try {
   const watched = await request('thread.watch',{threadId,activate:true});
   assert.equal(watched.cliActivated,true);
   assert.equal(watched.snapshot.supportsImages,true);
-  assert.equal(watched.snapshot.supportsAttachments,false);
+  assert.equal(watched.snapshot.supportsAttachments,true);
   assert.equal((await request('thread.settings.read',{threadId})).models[0].supportsImages,true);
   const permissions = await request('thread.permissions.read',{threadId});
   assert.equal(permissions.mode,'read-only');
@@ -199,6 +302,7 @@ try {
   console.log('通过：真实 CLI 审批、手机协议拒绝与解决回执');
   // 普通启动也在列表订阅期间开启后台同步，随后恢复关闭以验证跨重启保留。
   assert.equal(await control({type:'set_background_sync',enabled:true}),true);
+  await checkFeatures(projectId);
   await observeExternal(home);
   assert.equal(await control({type:'set_background_sync',enabled:false}),false);
   await disconnect();
@@ -234,6 +338,7 @@ try {
   const otherReply = await event(s=>s.threadId===otherId && !s.activeTurnId && s.messages.some(m=>m.role==='assistant'),'第二实例图文');
   assert.deepEqual(received,one);
   await checkImages(otherReply.snapshot,'第二实例',one,secondHost);
+  await checkFeatures(projectId,secondHost);
   console.log('通过：多实例重启读回、纯图片续聊、第二实例新建图文，拒绝跨实例及取消订阅后读取');
 } finally {
   phone?.terminate();
