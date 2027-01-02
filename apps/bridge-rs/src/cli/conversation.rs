@@ -103,15 +103,32 @@ fn visible(item: &Value) -> Option<Value> {
     }
 }
 
-fn push_item(items: &mut Vec<Value>, item: Value) {
+const MAX_TURN_ITEMS: usize = 100;
+
+/// 长任务先淘汰命令和进度，保留提问、图片和最终回复。只有丢失文件或报告边界才影响汇总。
+fn push_item(items: &mut Vec<Value>, item: Value) -> bool {
     if let Some(row) = items.iter_mut().find(|v| v["id"] == item["id"]) {
         *row = item;
-    } else {
-        if items.len() >= 100 {
-            items.remove(0);
-        }
-        items.push(item);
+        return false;
     }
+    items.push(item);
+    if items.len() <= MAX_TURN_ITEMS {
+        return false;
+    }
+    // 同级按最早出现的顺序淘汰。文件和最终回复共用一级，缺口只会出现在首个保留的报告之前。
+    let index = items
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, row)| match row["type"].as_str() {
+            Some("commandExecution") => 0,
+            Some("agentMessage") if row["phase"] != "final_answer" => 1,
+            Some("userMessage") => 3,
+            _ => 2,
+        })
+        .unwrap()
+        .0;
+    let removed = items.remove(index);
+    removed["type"] == "fileChange" || removed["phase"] == "final_answer"
 }
 
 impl Conversation {
@@ -212,13 +229,14 @@ impl Conversation {
             turns.last_mut().ok_or(BAD)?
         };
         row["status"] = json!(status);
-        if t["items"].as_array().is_some_and(|a| a.len() > 100) {
-            row["truncated"] = json!(true);
-        }
         row["durationMs"] = json!(t["durationMs"].as_u64());
         let items = row["items"].as_array_mut().ok_or(BAD)?;
+        let mut truncated = false;
         for item in t["items"].as_array().ok_or(BAD)?.iter().filter_map(visible) {
-            push_item(items, item);
+            truncated |= push_item(items, item);
+        }
+        if truncated {
+            row["truncated"] = json!(true);
         }
         self.bound_reports();
         self.dirty = true;
@@ -286,9 +304,6 @@ impl Conversation {
                     .rev()
                     .find(|t| t["turnId"] == p["turnId"])
                     .ok_or(BAD)?;
-                if turn["items"].as_array().is_some_and(|a| a.len() >= 100) {
-                    turn["truncated"] = json!(true);
-                }
                 let items = turn["items"].as_array_mut().ok_or(BAD)?;
                 if method == "item/agentMessage/delta" {
                     let id = identifier(&p["itemId"]).ok_or(BAD)?;
@@ -303,12 +318,15 @@ impl Conversation {
                         if text.len() < 480000 {
                             text.push_str(delta);
                         }
-                    } else {
-                        push_item(items, json!({"id":id,"type":"agentMessage","text":delta}));
+                    } else if push_item(items, json!({"id":id,"type":"agentMessage","text":delta}))
+                    {
+                        turn["truncated"] = json!(true);
                     }
                 } else if let Some(item) = visible(&p["item"]) {
-                    if method == "item/completed" || !items.iter().any(|r| r["id"] == item["id"]) {
-                        push_item(items, item);
+                    if (method == "item/completed" || !items.iter().any(|r| r["id"] == item["id"]))
+                        && push_item(items, item)
+                    {
+                        turn["truncated"] = json!(true);
                     }
                 } else {
                     return Ok(());

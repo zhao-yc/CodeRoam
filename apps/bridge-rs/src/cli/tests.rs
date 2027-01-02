@@ -117,6 +117,107 @@ fn image_only_turn_survives_completion_without_leaking_inline_data() {
 }
 
 #[test]
+fn long_turn_keeps_prompt_images_and_both_reports_on_read_and_live_updates() {
+    let src = "data:image/jpeg;base64,/9j/4A==";
+    let mut items = vec![json!({"type":"userMessage","id":"prompt","content":[
+        {"type":"text","text":"查看示例"},{"type":"image","url":src}]})];
+    let reply = |id: &str| json!({"type":"agentMessage","id":id,"phase":"final_answer","text":id});
+    items.push(json!({"id":"edit","type":"fileChange","status":"completed",
+        "changes":[{"path":"example.txt","diff":"hello\n","kind":{"type":"add"}}]}));
+    for n in 0..120 {
+        if n == 60 {
+            items.push(reply("first"));
+        }
+        items.push(json!({"id":format!("cmd{n}"),"type":"commandExecution","status":"completed"}));
+    }
+    items.push(reply("last"));
+    let mut r = fixture();
+    let mut live = Conversation::new(&r).unwrap();
+    for item in &items {
+        live.notify("item/completed", &json!({"turnId":"t","item":item}))
+            .unwrap();
+    }
+    live.notify(
+        "turn/completed",
+        &json!({"turn":{"id":"t","status":"completed","items":[]}}),
+    )
+    .unwrap();
+    r["thread"]["turns"][0] = json!({"id":"t","status":"completed","items":items});
+    let history = Conversation::new(&r).unwrap();
+    for c in [&live, &history] {
+        let snap = c.snapshot();
+        let rows = snap["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 100);
+        assert_eq!(rows[0]["text"], "查看示例");
+        assert_eq!(rows[0]["imageCount"], 1);
+        assert!(!snap.to_string().contains(src));
+        assert_eq!(
+            images::preview(c, &json!({"messageId":"prompt"})).unwrap()["images"][0],
+            src
+        );
+        let ids: Vec<_> = rows
+            .iter()
+            .filter(|m| m["role"] != "tool")
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["prompt", "first", "last"]);
+        assert_eq!(
+            c.report(&json!({"reportId":"first"})).unwrap()["report"]["fileCount"],
+            1
+        );
+        assert!(c.report(&json!({"reportId":"last"})).unwrap()["report"].is_null());
+    }
+}
+
+#[test]
+fn progress_cannot_spend_the_prompt_or_final_reply_budget() {
+    for length in [1, 2000] {
+        let mut r = fixture();
+        let items = r["thread"]["turns"][0]["items"].as_array_mut().unwrap();
+        items.push(
+            json!({"id":"ask","type":"userMessage","content":[{"type":"text","text":"开始"}]}),
+        );
+        items.push(
+            json!({"id":"first","type":"agentMessage","phase":"final_answer","text":"首次回复"}),
+        );
+        for n in 0..115 {
+            items.push(json!({"id":format!("step{n}"),"type":"agentMessage","phase":"commentary","text":"进".repeat(length)}));
+        }
+        items.push(json!({"id":"more","type":"userMessage","content":[{"type":"image","url":"data:image/jpeg;base64,/9j/4A=="}]}));
+        let snap = Conversation::new(&r).unwrap().snapshot();
+        let rows = snap["messages"].as_array().unwrap();
+        assert_eq!(rows[0]["id"], "ask");
+        assert_eq!(rows[1]["id"], "first");
+        assert_eq!(rows[rows.len() - 2]["id"], "step114");
+        assert_eq!(rows.last().unwrap()["imageCount"], 1);
+        assert!(rows.len() <= 80);
+        assert!(
+            rows.iter()
+                .map(|m| m["text"].as_str().unwrap().chars().count())
+                .sum::<usize>()
+                <= 120000
+        );
+    }
+}
+
+#[test]
+fn missing_file_changes_still_block_incomplete_reports() {
+    let mut r = fixture();
+    let items = r["thread"]["turns"][0]["items"].as_array_mut().unwrap();
+    for n in 0..101 {
+        items.push(
+            json!({"id":format!("file{n}"),"type":"fileChange","status":"completed","changes":[]}),
+        );
+    }
+    items.push(json!({"id":"final","type":"agentMessage","phase":"final_answer","text":"结束"}));
+    let c = Conversation::new(&r).unwrap();
+    assert_eq!(
+        c.report(&json!({"reportId":"final"})).unwrap_err().code,
+        "REPORT_INCOMPLETE"
+    );
+}
+
+#[test]
 fn restricted_permissions_preserve_reviewer() {
     let mut r = fixture();
     let preset = Conversation::new(&r).unwrap().permissions;

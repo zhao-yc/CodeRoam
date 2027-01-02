@@ -7,7 +7,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -611,6 +611,9 @@ pub(crate) fn project_with_files(
     let mut visible = VecDeque::new();
     let mut seen = HashSet::new();
     let mut budget = MAX_TEXT;
+    let mut candidates = Vec::new();
+    let mut reserved = HashMap::new();
+    let mut reserved_chars = 0;
     for turn in turns.iter().rev() {
         for item in list(&turn["items"]).iter().rev() {
             let Some(id) = identifier(&item["id"]) else {
@@ -629,34 +632,51 @@ pub(crate) fn project_with_files(
             if !seen.insert(id) {
                 continue;
             }
-            let text = visible_text(content, budget.min(32000));
-            let (text, image_count) = if role == "user" {
-                (text, count(item))
-            } else {
-                let (body, paths) = crate::assistant_images::extract(text);
-                let n = paths.len();
-                if n > 0 {
-                    files.insert(id.to_owned(), paths);
+            // 和历史读取保持相同的对话优先策略，给最新进度留出空间。先预留再按原序投影，图片索引也只绑定实际可见项。
+            if (role == "user" || item["phase"] == "final_answer")
+                && reserved.len() < MAX_MESSAGES / 2
+            {
+                let size = visible_chars(content).take(32000).count();
+                if reserved_chars + size <= MAX_TEXT * 3 / 4 {
+                    reserved.insert(id, size);
+                    reserved_chars += size;
                 }
-                (body, n)
-            };
-            if text.is_empty() && image_count == 0 {
-                continue;
             }
-            budget = budget.saturating_sub(text.chars().count());
-            let mut message = json!({
-                "id":id, "role":role, "kind":kind, "text":text,
-                "turnId":turn["turnId"], "phase":item["phase"], "status":turn["status"],
-            });
-            if image_count > 0 {
-                message["imageCount"] = json!(image_count);
-            }
-            visible.push_front(message);
-            if visible.len() == MAX_MESSAGES || budget == 0 {
-                break;
-            }
+            candidates.push((turn, item, id, kind, role, content));
         }
-        if visible.len() == MAX_MESSAGES || budget == 0 {
+    }
+    for (turn, item, id, kind, role, content) in candidates {
+        if let Some(size) = reserved.remove(id) {
+            reserved_chars -= size;
+        } else if visible.len() + reserved.len() >= MAX_MESSAGES || budget <= reserved_chars {
+            continue;
+        }
+        let text = visible_chars(content)
+            .take(budget.saturating_sub(reserved_chars).min(32000))
+            .collect();
+        let (text, image_count) = if role == "user" {
+            (text, count(item))
+        } else {
+            let (body, paths) = crate::assistant_images::extract(text);
+            let n = paths.len();
+            if n > 0 {
+                files.insert(id.to_owned(), paths);
+            }
+            (body, n)
+        };
+        if text.is_empty() && image_count == 0 {
+            continue;
+        }
+        budget = budget.saturating_sub(text.chars().count());
+        let mut message = json!({
+            "id":id, "role":role, "kind":kind, "text":text,
+            "turnId":turn["turnId"], "phase":item["phase"], "status":turn["status"],
+        });
+        if image_count > 0 {
+            message["imageCount"] = json!(image_count);
+        }
+        visible.push_front(message);
+        if visible.len() == MAX_MESSAGES || (budget == 0 && reserved.is_empty()) {
             break;
         }
     }
@@ -679,17 +699,16 @@ pub(crate) fn project_with_files(
     )
 }
 
-fn visible_text(value: &Value, limit: usize) -> String {
-    if let Some(text) = value.as_str() {
-        text.chars().take(limit).collect()
-    } else {
-        list(value)
-            .iter()
-            .filter_map(|part| part.as_str().or_else(|| part["text"].as_str()))
-            .flat_map(str::chars)
-            .take(limit)
-            .collect()
-    }
+fn visible_chars(value: &Value) -> impl Iterator<Item = char> + '_ {
+    value
+        .as_str()
+        .into_iter()
+        .chain(
+            list(value)
+                .iter()
+                .filter_map(|part| part.as_str().or_else(|| part["text"].as_str())),
+        )
+        .flat_map(str::chars)
 }
 
 fn now_ms() -> u64 {
