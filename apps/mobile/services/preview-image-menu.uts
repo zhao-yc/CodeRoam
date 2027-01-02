@@ -1,0 +1,34 @@
+// Web 原生事件包含按键字段，uni-app x 的 MouseEvent 别名指向 UniPointerEvent，会丢失这些字段。
+type PreviewMaskStyle = { pointerEvents: string }
+type PreviewMask = { matches: (selector: string) => boolean, style: PreviewMaskStyle }
+type PreviewMouseEvent = { button: number, ctrlKey: boolean, target: PreviewMask | null }
+
+// uni-app x 的 Web 预览层把所有鼠标键都转成轻触。应用启动时统一处理各处的 uni.previewImage。
+export function bindPreviewImageMenu() {
+  const handleButton = (event: Event) => {
+    const mouse = event as unknown as PreviewMouseEvent
+    const controlClick = mouse.button == 0 && mouse.ctrlKey
+    if (mouse.button == 0 && !controlClick) return
+    const mask = mouse.target
+    if (!(event.target instanceof HTMLElement) || mask == null || !mask.matches('.uni-preview-image-patch')) return
+
+    // 阻止手势层收到按下和松开，保留浏览器默认行为，包括 macOS 的 Control + 单击。
+    event.stopPropagation()
+    if (event.type != 'mousedown' || (mouse.button != 2 && !controlClick)) return
+
+    // 临时让右键菜单命中下方原图。不同系统可能在按下或松开时打开菜单，等本轮事件结束再恢复。
+    const previous = mask.style.pointerEvents
+    mask.style.pointerEvents = 'none'
+    const restore = () => {
+      window.removeEventListener('mouseup', restore, true)
+      window.removeEventListener('contextmenu', restore, true)
+      window.removeEventListener('blur', restore)
+      requestAnimationFrame(() => { mask.style.pointerEvents = previous })
+    }
+    window.addEventListener('mouseup', restore, true)
+    window.addEventListener('contextmenu', restore, true)
+    window.addEventListener('blur', restore)
+  }
+  document.addEventListener('mousedown', handleButton, true)
+  document.addEventListener('mouseup', handleButton, true)
+}
