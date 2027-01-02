@@ -1,11 +1,14 @@
-import type { DesktopManager } from './types'
+import type { DesktopManager, StopPrompt } from './types'
 
 type Invoke = <T>(command: string, arguments_?: Record<string, unknown>) => Promise<T>
 
 /** 共用界面通过固定的管理操作访问宿主，调用方无法传入任意命令或系统路径。 */
 export function desktopApi(): DesktopManager | undefined {
   if (window.desktopManager) return window.desktopManager
-  const tauri = window as Window & { __TAURI__?: { core: { invoke: Invoke } } }
+  const tauri = window as Window & { __TAURI__?: { core: {
+    invoke: Invoke
+    Channel: new <T>() => { onmessage: (message: T) => void }
+  } } }
   const invoke = tauri.__TAURI__?.core.invoke
   if (!invoke) return undefined
 
@@ -19,6 +22,12 @@ export function desktopApi(): DesktopManager | undefined {
   }
 
   return {
+    observeStop: receive => {
+      const channel = new tauri.__TAURI__!.core.Channel<StopPrompt | null>()
+      channel.onmessage = receive
+      return invoke('manager_observe_stop', { channel })
+    },
+    answerStop: (id, confirmed) => invoke('manager_answer_stop', { id, confirmed }),
     getContext: () => request('manager_context'),
     chooseWorker: () => request('manager_choose_worker'),
     status: () => request('manager_status'),

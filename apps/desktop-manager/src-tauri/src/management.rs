@@ -3,7 +3,7 @@ use crate::{
     manager_config::{self, Worker},
     require_manager, reveal, worker_executable,
 };
-use coderoam_bridge::worker::{OwnedWorker, RuntimeHealth};
+use coderoam_bridge::worker::{OwnedWorker, RuntimeHealth, StopImpact};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -12,11 +12,11 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow, ipc::Channel};
+use tokio::sync::oneshot;
 
 const STATE_ERROR: &str = "桌面管理状态不可用";
 const NO_SELECTION: &str = "请先选择现有的托管配置";
-const BUSY: &str = "手机操作尚未完成，请等操作结束后重试";
 const STOP_ERROR: &str = "无法核对守护的退出状态";
 #[cfg(not(windows))]
 const UNSUPPORTED: &str = "此系统的托管迁移尚未通过验证";
@@ -332,47 +332,190 @@ async fn start_service(app: &AppHandle) -> Result<(), &'static str> {
     }
 }
 
-pub async fn stop_service(app: &AppHandle, confirm: bool) -> Result<(), &'static str> {
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopAction {
+    Stop,
+    Restart,
+    #[cfg(windows)]
+    Switch,
+    Exit,
+}
+
+#[derive(Clone, Serialize)]
+pub struct StopPrompt {
+    id: String,
+    action: StopAction,
+    impact: StopImpact,
+    changed: bool,
+}
+
+#[derive(Default)]
+pub struct StopDialog {
+    channel: Option<Channel<Option<StopPrompt>>>,
+    pending: Option<(StopPrompt, oneshot::Sender<bool>)>,
+}
+
+impl StopDialog {
+    /// 每次只认可当前弹窗的一次回答，旧窗口的迟到点击不能确认新任务。
+    fn answer(&mut self, id: &str, confirmed: bool) {
+        if self.pending.as_ref().is_some_and(|(p, _)| p.id == id) {
+            self.finish(confirmed);
+        }
+    }
+
+    fn finish(&mut self, confirmed: bool) {
+        if let Some((_, reply)) = self.pending.take() {
+            if let Some(channel) = &self.channel {
+                let _ = channel.send(None);
+            }
+            let _ = reply.send(confirmed);
+        }
+    }
+}
+
+pub fn awaiting_confirmation(state: &DesktopState) -> bool {
+    state
+        .stop_dialog
+        .lock()
+        .is_ok_and(|dialog| dialog.pending.is_some())
+}
+
+pub fn cancel_confirmation(state: &DesktopState) {
+    if let Ok(mut dialog) = state.stop_dialog.lock() {
+        dialog.finish(false);
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn stale_or_repeated_answers_cannot_stop_the_next_service() {
+        let mut dialog = StopDialog::default();
+        for (i, action) in [StopAction::Stop, StopAction::Restart, StopAction::Exit]
+            .into_iter()
+            .enumerate()
+        {
+            let (tx, mut rx) = oneshot::channel();
+            let id = i.to_string();
+            let prompt = StopPrompt {
+                id: id.clone(),
+                action,
+                impact: StopImpact::default(),
+                changed: false,
+            };
+            dialog.pending = Some((prompt, tx));
+            dialog.answer("old", true);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let confirmed = i == 0;
+            dialog.answer(&id, confirmed);
+            dialog.answer(&id, true);
+            assert_eq!(rx.try_recv(), Ok(confirmed));
+            assert!(dialog.pending.is_none());
+        }
+    }
+}
+
+/// 仅托盘启动时可能尚无管理窗口，新窗口订阅后补发当前确认。
+#[tauri::command]
+pub fn manager_observe_stop(
+    app: AppHandle,
+    window: WebviewWindow,
+    channel: Channel<Option<StopPrompt>>,
+) -> Result<(), &'static str> {
+    require_manager(&window)?;
+    let state = app.state::<DesktopState>();
+    let mut dialog = state.stop_dialog.lock().map_err(|_| STATE_ERROR)?;
+    if let Some((prompt, _)) = &dialog.pending {
+        channel
+            .send(Some(prompt.clone()))
+            .map_err(|_| STATE_ERROR)?;
+    }
+    dialog.channel = Some(channel);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn manager_answer_stop(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    confirmed: bool,
+) -> Result<(), &'static str> {
+    require_manager(&window)?;
+    let state = app.state::<DesktopState>();
+    state
+        .stop_dialog
+        .lock()
+        .map_err(|_| STATE_ERROR)?
+        .answer(&id, confirmed);
+    Ok(())
+}
+
+/// 与服务切换锁分开接收回答，关窗或超时一律保留原服务。前端不能直接传入强制停止参数。
+async fn confirm_stop(
+    app: &AppHandle,
+    action: StopAction,
+    impact: StopImpact,
+    changed: bool,
+) -> Result<bool, &'static str> {
+    let state = app.state::<DesktopState>();
+    let (reply, answer) = oneshot::channel();
+    let prompt = StopPrompt {
+        id: uuid::Uuid::new_v4().to_string(),
+        action,
+        impact,
+        changed,
+    };
+    {
+        let mut dialog = state.stop_dialog.lock().map_err(|_| STATE_ERROR)?;
+        if let Some(channel) = &dialog.channel {
+            channel
+                .send(Some(prompt.clone()))
+                .map_err(|_| STATE_ERROR)?;
+        }
+        dialog.pending = Some((prompt, reply));
+    }
+    reveal(app);
+    let result = tokio::time::timeout(Duration::from_secs(180), answer).await;
+    cancel_confirmation(&state);
+    Ok(matches!(result, Ok(Ok(true))))
+}
+
+/// 只有桥接确认停止接单后才能回收进程。取消时同样阻止后续重启、切换或退出。
+pub async fn stop_service(app: &AppHandle, action: StopAction) -> Result<bool, &'static str> {
     let state = app.state::<DesktopState>();
     let mut active = state.worker.lock().await;
     let Some(running) = active.as_mut() else {
-        return Ok(());
+        return Ok(true);
     };
     if !running.worker.exited().map_err(|_| STOP_ERROR)? {
-        let accepted = running
+        let mut confirmed = None;
+        while let Some(impact) = running
             .worker
-            .prepare_stop(false)
+            .prepare_stop(confirmed)
             .await
-            .map_err(|_| STOP_ERROR)?;
-        if !accepted {
-            #[cfg(windows)]
-            if confirm && crate::windows_migration::confirm_exit().await {
-                if !running
-                    .worker
-                    .prepare_stop(true)
-                    .await
-                    .map_err(|_| STOP_ERROR)?
-                {
-                    return Err(STOP_ERROR);
-                }
-            } else {
-                return Err(BUSY);
+            .map_err(|_| STOP_ERROR)?
+        {
+            if !confirm_stop(app, action, impact, confirmed.is_some()).await? {
+                return Ok(false);
             }
-            #[cfg(not(windows))]
-            {
-                let _ = confirm;
-                return Err(BUSY);
-            }
+            confirmed = Some(impact.revision);
         }
     }
     let _stopping = Flag::begin(&state.stopping);
     let Some(running) = active.take() else {
-        return Ok(());
+        return Ok(true);
     };
     running.worker.stop().await.map_err(|_| STOP_ERROR)?;
     update_tray(&state, "服务已停止");
     note(&state, "连接服务已停止", false);
-    Ok(())
+    Ok(true)
 }
 
 pub async fn monitor(app: AppHandle) {
@@ -461,23 +604,26 @@ pub async fn manager_start(app: AppHandle, window: WebviewWindow) -> Result<(), 
 }
 
 #[tauri::command]
-pub async fn manager_stop(app: AppHandle, window: WebviewWindow) -> Result<(), &'static str> {
+pub async fn manager_stop(app: AppHandle, window: WebviewWindow) -> Result<bool, &'static str> {
     require_manager(&window)?;
     let state = app.state::<DesktopState>();
     let _operation = state.transition.lock().await;
-    stop_service(&app, false).await
+    stop_service(&app, StopAction::Stop).await
 }
 
 #[tauri::command]
-pub async fn manager_restart(app: AppHandle, window: WebviewWindow) -> Result<(), &'static str> {
+pub async fn manager_restart(app: AppHandle, window: WebviewWindow) -> Result<bool, &'static str> {
     require_manager(&window)?;
     let state = app.state::<DesktopState>();
     let _operation = state.transition.lock().await;
     selection(&state)?
         .ok_or(NO_SELECTION)?
         .validate_takeover()?;
-    stop_service(&app, false).await?;
-    start_service(&app).await
+    if !stop_service(&app, StopAction::Restart).await? {
+        return Ok(false);
+    }
+    start_service(&app).await?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -494,7 +640,9 @@ pub async fn manager_choose_worker(
             let worker = Worker::read(&path)?;
             worker.validate_takeover()?;
             worker_executable()?;
-            stop_service(&app, false).await?;
+            if !stop_service(&app, StopAction::Switch).await? {
+                return context(&app);
+            }
             manager_config::remember(&manager_config::preference_path()?, &worker)?;
             *state.selection.lock().map_err(|_| STATE_ERROR)? = Some(worker);
             let _ = start_service(&app).await;

@@ -170,10 +170,5 @@ switch ($request.action) {
       if ($dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) { ConvertTo-Json -Compress -InputObject $dialog.FileName } else { 'null' }
     } finally { $dialog.Dispose() }
   }
-  'confirm' {
-    Add-Type -AssemblyName System.Windows.Forms
-    $answer = [Windows.Forms.MessageBox]::Show('手机操作尚未完成。仍然退出 CodeRoam？','退出连接服务','YesNo','Warning','Button2')
-    if ($answer -eq [Windows.Forms.DialogResult]::Yes) { 'true' } else { 'false' }
-  }
   default { throw 'invalid migration action' }
 }

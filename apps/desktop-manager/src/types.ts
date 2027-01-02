@@ -32,7 +32,15 @@ export type RuntimeStatus = {
 }
 
 export type LogEntry = { time: number | string; level: string; message: string }
+export type StopPrompt = {
+  id: string
+  action: 'stop' | 'restart' | 'switch' | 'exit'
+  impact: { running: number; queued: number; writes: number }
+  changed: boolean
+}
 export type DesktopManager = {
+  observeStop?(receive: (prompt: StopPrompt | null) => void): Promise<void>
+  answerStop?(id: string, confirmed: boolean): Promise<void>
   getContext(): Promise<ManagerContext>
   chooseWorker(): Promise<ManagerContext>
   status(): Promise<RuntimeStatus>

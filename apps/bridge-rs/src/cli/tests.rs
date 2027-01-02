@@ -1,5 +1,30 @@
 use super::*;
 
+#[test]
+fn stop_check_distinguishes_reads_from_writes() {
+    for method in [
+        "threads.list",
+        "projects.list",
+        "thread.history",
+        "thread.watch",
+        "thread.images",
+        "thread.permissions.read",
+        "ping",
+    ] {
+        assert!(matches!(work_kind(method), WorkKind::Query), "{method}");
+    }
+    for method in [
+        "turn.send",
+        "thread.create",
+        "approval.reply",
+        "thread.delete",
+        "attachment.chunk",
+        "thread.goal.update",
+    ] {
+        assert!(matches!(work_kind(method), WorkKind::Write), "{method}");
+    }
+}
+
 /// 只供手工在线验收。使用已有登录和临时只读聊天，不读取历史，不批准工具请求。
 #[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]

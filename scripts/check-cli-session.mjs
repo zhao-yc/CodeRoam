@@ -76,11 +76,16 @@ async function checkFeatures(projectId,host={}) {
   if (available.length) await run('thread.settings.update',{changes:{effort:available[0]}});
   else await assert.rejects(run('thread.settings.update',{changes:{effort:'invalid'}}),/BAD_PARAMS/);
   const enqueue=text=>run('turn.send',{text,queueAction:'enqueue'});
+  const before = await stopImpact(1,0);
   const first=await enqueue('先取回');
   assert.equal(first.queued,true);
+  // 用户读提示期间新增的消息不能被旧确认一起丢弃。取消确认后仍可编辑和继续执行。
+  await stopImpact(1,1,before.revision);
   const edit=await run('turn.send',{queueAction:'edit',queueId:first.queueId});
   assert.equal(edit.draft.text,'先取回');
+  await stopImpact(1,1);
   await run('turn.send',{queueAction:'cancel',queueId:first.queueId});
+  await stopImpact(1,0);
   await enqueue('自动开始');
   await run('turn.steer',{text:'同轮追加',expectedTurnId});
   await wait(s=>s.queuedMessages.length===1,'显示等待消息');
@@ -167,6 +172,7 @@ async function checkCliPermissions(projectId,call,host) {
   // 完成和队列暂停可合并在同一帧，不能把同一帧消费两次。
   await wait(s=>!s.activeTurnId&&s.messages.some(m=>m.text==='随消息切换')&&
     s.queuedMessages?.some(q=>q.id===queued.queueId&&q.state==='paused'),'权限变化暂停旧队列');
+  await stopImpact(0,1);
   await run('turn.send',{queueAction:'cancel',queueId:queued.queueId});
   await run('thread.unwatch');
   await assert.rejects(read(),/THREAD_NOT_FOUND/);
@@ -247,6 +253,29 @@ const relay = createRelay({identities:[
   {id:'cli-test',role:'mobile',hostIds:[hostId],tokenSha256:tokenHash(phoneToken)},
 ]});
 let worker, phone, generation, control;
+async function stopImpact(running,queued,confirmed=null) {
+  const impact=await control({type:'prepare_stop',confirmed});
+  assert.deepEqual(impact,{revision:impact?.revision,running,queued,writes:0});
+  assert.ok(Number.isSafeInteger(impact.revision));
+  return impact;
+}
+
+// 验证确认确实封闭本次守护下的全部实例，使用独立的回环会话，不触碰真实聊天。
+async function checkForceStop(threadId,host={}) {
+  const run=(method,p={})=>request(method,{threadId,...p},host);
+  await run('thread.watch');
+  scenario='hold';
+  await run('turn.send',{text:'合成强制停止测试'});
+  await run('turn.send',{text:'合成待发消息',queueAction:'enqueue'});
+  const {revision}=await stopImpact(1,1);
+  assert.equal(await control({type:'prepare_stop',confirmed:revision}),null);
+  await assert.rejects(request('threads.list',{},host),/SERVICE_DRAINING/);
+  if (host.hostId) await assert.rejects(request('threads.list'),/SERVICE_DRAINING/);
+  await disconnect();
+  finishHeld?.();
+  scenario='';
+}
+
 async function disconnect() {
   if (!worker || worker.exitCode !== null) return;
   const exit = once(worker,'exit');
@@ -364,6 +393,10 @@ try {
       const answer = once(output,'line',{signal:AbortSignal.timeout(6000)});
       worker.stdin.write(JSON.stringify(message)+'\n');
       const reply = JSON.parse((await answer)[0]);
+      if (message.type==='prepare_stop') {
+        assert.equal(reply.type,'prepared');
+        return reply.impact;
+      }
       assert.equal(reply.type,'health');
       return reply.value.backgroundSyncEnabled;
     };
@@ -462,14 +495,15 @@ try {
   await disconnect();
   await connect(false,false);
   const independent = await checkProjectless();
-  await disconnect();
+  await checkForceStop(independent);
   fs.writeFileSync(path.join(second,'.codex-global-state.json'),JSON.stringify({
     'local-projects':{saved:{id:'saved-project',name:'合成项目',rootPaths:[cwd]}},
   }));
   const another = await connect(true,false);
   const target = {hostId:another.id,expectedGeneration:another.instanceGeneration};
   await assert.rejects(request('thread.watch',{threadId:independent},target),/THREAD_NOT_FOUND/);
-  await checkProjectless(target);
+  await checkForceStop(await checkProjectless(target),target);
+  console.log('通过：普通启动与多实例下任务、暂停和编辑中队列计数，拒绝过期确认，确认后停止接单并退出');
   console.log('通过：普通启动无项目首发、多实例保留原项目默认值、独立目录与跨实例隔离');
 } finally {
   phone?.terminate();

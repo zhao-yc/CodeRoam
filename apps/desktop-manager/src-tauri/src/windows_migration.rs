@@ -456,12 +456,6 @@ pub async fn choose() -> Result<Option<PathBuf>, &'static str> {
     action(json!({"action":"choose"}), true).await
 }
 
-pub async fn confirm_exit() -> bool {
-    action(json!({"action":"confirm"}), true)
-        .await
-        .unwrap_or(false)
-}
-
 pub async fn login(set: Option<(bool, bool)>) -> Result<LoginItem, &'static str> {
     let error = "无法核对或更新 Windows 登录启动项";
     let executable = env::current_exe().map_err(|_| error)?;

@@ -52,7 +52,7 @@ enum Control {
         enabled: bool,
     },
     PrepareStop {
-        confirmed: bool,
+        confirmed: Option<u64>,
     },
     Stop,
 }
@@ -140,7 +140,7 @@ enum Reply {
     Status { state: ProcessState },
     Health { value: RuntimeHealth },
     SettingRejected,
-    Prepared { accepted: bool },
+    Prepared { impact: Option<StopImpact> },
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -158,11 +158,56 @@ pub struct RuntimeInstance {
     pub ready: bool,
 }
 
+/// 只向本机管理端提供汇总数字。每次接收写入或改变执行阶段都会使旧确认失效。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StopImpact {
+    pub revision: u64,
+    pub running: usize,
+    pub queued: usize,
+    pub writes: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkKind {
+    Query,
+    Write,
+    Running,
+    Queued,
+}
+
 #[derive(Default)]
 struct RuntimeState {
     status: RuntimeHealth,
+    impact: StopImpact,
     sync_file: Option<PathBuf>,
     draining: bool,
+}
+
+impl RuntimeState {
+    fn count(&mut self, kind: WorkKind) -> Option<&mut usize> {
+        match kind {
+            WorkKind::Query => None,
+            WorkKind::Write => Some(&mut self.impact.writes),
+            WorkKind::Running => Some(&mut self.impact.running),
+            WorkKind::Queued => Some(&mut self.impact.queued),
+        }
+    }
+
+    fn register(&mut self, kind: WorkKind) {
+        if let Some(count) = self.count(kind) {
+            *count += 1;
+            self.status.pending += 1;
+            self.impact.revision += 1;
+        }
+    }
+
+    fn release(&mut self, kind: WorkKind) {
+        if let Some(count) = self.count(kind) {
+            *count -= 1;
+            self.status.pending -= 1;
+            self.impact.revision += 1;
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -231,15 +276,14 @@ impl RuntimeSignals {
             .unwrap_or_default()
     }
 
-    fn prepare(&self, confirmed: bool) -> bool {
-        self.0.lock().is_ok_and(|mut state| {
-            if state.status.pending != 0 && !confirmed {
-                return false;
-            }
-            // 检查与关闭入口在同一次加锁完成，防止确认后又接收新的手机操作。
-            state.draining = true;
-            true
-        })
+    /// 确认期间照常接单。只有风险已消失或仍是刚才确认的那批操作，才原子地关闭入口。
+    fn prepare(&self, confirmed: Option<u64>) -> io::Result<Option<StopImpact>> {
+        let mut state = self.0.lock().map_err(|_| protocol_error())?;
+        if state.status.pending != 0 && confirmed != Some(state.impact.revision) {
+            return Ok(Some(state.impact));
+        }
+        state.draining = true;
+        Ok(None)
     }
 
     pub(crate) fn connected(&self, value: bool) {
@@ -257,17 +301,19 @@ impl RuntimeSignals {
         }
     }
 
-    pub(crate) fn enter(&self) -> Option<PendingWork> {
+    pub(crate) fn enter(&self, kind: WorkKind) -> Option<PendingWork> {
         let mut state = self.0.lock().ok()?;
         if state.draining {
             return None;
         }
-        state.status.pending += 1;
-        Some(PendingWork(self.clone()))
+        state.register(kind);
+        Some(PendingWork(self.clone(), kind))
     }
 
     pub(crate) async fn drain(&self) {
-        self.prepare(true);
+        if let Ok(mut state) = self.0.lock() {
+            state.draining = true;
+        }
         let _ = timeout(Duration::from_millis(2400), async {
             while self.health().pending != 0 {
                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -277,13 +323,80 @@ impl RuntimeSignals {
     }
 }
 
-pub(crate) struct PendingWork(RuntimeSignals);
+pub(crate) struct PendingWork(RuntimeSignals, WorkKind);
+
+impl PendingWork {
+    /// 写请求转入队列或开始执行时沿用同一份凭证，避免重复计数或短暂出现零任务。
+    pub(crate) fn transition(mut self, kind: WorkKind) -> Self {
+        if let Ok(mut state) = self.0.0.lock() {
+            state.release(self.1);
+            state.register(kind);
+            self.1 = kind;
+        }
+        self
+    }
+}
 
 impl Drop for PendingWork {
     fn drop(&mut self) {
         if let Ok(mut state) = self.0.0.lock() {
-            state.status.pending -= 1;
+            state.release(self.1);
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn queries_do_not_block_stop_and_the_gate_stays_closed() {
+        let signals = RuntimeSignals::default();
+        let _read = signals.enter(WorkKind::Query).unwrap();
+        assert_eq!(signals.health().pending, 0);
+        assert_eq!(signals.prepare(None).unwrap(), None);
+        assert!(signals.enter(WorkKind::Write).is_none());
+        assert!(signals.enter(WorkKind::Query).is_none());
+    }
+
+    #[test]
+    fn confirmation_covers_only_the_same_work_even_if_counts_match() {
+        let signals = RuntimeSignals::default();
+        let task = signals
+            .enter(WorkKind::Write)
+            .unwrap()
+            .transition(WorkKind::Running);
+        let queued = signals
+            .enter(WorkKind::Write)
+            .unwrap()
+            .transition(WorkKind::Queued);
+        let write = signals.enter(WorkKind::Write).unwrap();
+        let before = signals.prepare(None).unwrap().unwrap();
+        assert_eq!((before.running, before.queued, before.writes), (1, 1, 1));
+        drop(write);
+        drop(task);
+        let _next = queued.transition(WorkKind::Running);
+        let _new = signals
+            .enter(WorkKind::Write)
+            .unwrap()
+            .transition(WorkKind::Queued);
+        let _write = signals.enter(WorkKind::Write).unwrap();
+        let current = signals.prepare(Some(before.revision)).unwrap().unwrap();
+        assert_eq!((current.running, current.queued, current.writes), (1, 1, 1));
+        assert_ne!(before.revision, current.revision);
+        drop(signals.enter(WorkKind::Query).unwrap());
+        assert_eq!(signals.prepare(Some(current.revision)).unwrap(), None);
+        assert!(signals.enter(WorkKind::Write).is_none());
+    }
+
+    #[test]
+    fn cancelled_prompt_does_not_drain_and_finished_work_needs_no_confirmation() {
+        let signals = RuntimeSignals::default();
+        let first = signals.enter(WorkKind::Write).unwrap();
+        assert!(signals.prepare(None).unwrap().is_some());
+        let second = signals.enter(WorkKind::Write).unwrap();
+        drop((first, second));
+        assert_eq!(signals.prepare(None).unwrap(), None);
     }
 }
 
@@ -429,9 +542,9 @@ impl OwnedWorker {
         }
     }
 
-    pub async fn prepare_stop(&mut self, confirmed: bool) -> io::Result<bool> {
+    pub async fn prepare_stop(&mut self, confirmed: Option<u64>) -> io::Result<Option<StopImpact>> {
         match self.exchange(Control::PrepareStop { confirmed }).await? {
-            Reply::Prepared { accepted } => Ok(accepted),
+            Reply::Prepared { impact } => Ok(impact),
             _ => Err(protocol_error()),
         }
     }
@@ -615,11 +728,11 @@ async fn worker_loop(
                 send_frame(output, &Reply::Health { value }).await?;
             }
             Ok(Some(Control::PrepareStop { confirmed })) => {
-                let accepted = match bridge {
+                let impact = match bridge {
                     Some(child) => child.prepare_stop(confirmed).await?,
-                    None => signals.prepare(confirmed),
+                    None => signals.prepare(confirmed)?,
                 };
-                send_frame(output, &Reply::Prepared { accepted }).await?;
+                send_frame(output, &Reply::Prepared { impact }).await?;
             }
             Ok(Some(Control::SetBackgroundSync { enabled })) => {
                 let changed = match bridge {

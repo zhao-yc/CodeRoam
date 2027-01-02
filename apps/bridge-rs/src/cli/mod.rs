@@ -21,7 +21,7 @@ use crate::{
     journal::Journal,
     paired::PairedConfig,
     relay::{InstanceStatus, RelayConnection, RelayError, RelayRequest, ReplyError},
-    worker::{PendingWork, RuntimeInstance, RuntimeSignals},
+    worker::{PendingWork, RuntimeInstance, RuntimeSignals, WorkKind},
 };
 use conversation::Conversation;
 use serde_json::{Value, json};
@@ -269,6 +269,31 @@ async fn publish(
     Ok(())
 }
 
+/// 读请求也要遵守停止接单的边界，但不应阻止用户停服。未知方法保守按写入处理。
+fn work_kind(method: &str) -> WorkKind {
+    match method {
+        "ping"
+        | "command.status"
+        | "threads.list"
+        | "threads.watch"
+        | "threads.unwatch"
+        | "threads.mentions"
+        | "projects.list"
+        | "thread.create.plugins"
+        | "thread.create.permissions"
+        | "thread.create.settings"
+        | "thread.plugins.read"
+        | "thread.history"
+        | "thread.watch"
+        | "thread.unwatch"
+        | "thread.images"
+        | "thread.goal.read"
+        | "thread.permissions.read"
+        | "thread.settings.read" => WorkKind::Query,
+        _ => WorkKind::Write,
+    }
+}
+
 async fn serve(
     mut relay: RelayConnection,
     hosts: &mut HashMap<String, Host>,
@@ -285,7 +310,7 @@ async fn serve(
                     request.expected_generation.as_ref().is_none_or(|g|Some(g)==h.generation.as_ref())) else{
                     relay.respond(&request,Err(CHANGED)).await?;continue;
                 };
-                let Some(work)=signals.enter()else{relay.respond(&request,Err(error("SERVICE_DRAINING","服务正在退出"))).await?;continue;};
+                let Some(work)=signals.enter(work_kind(&request.method))else{relay.respond(&request,Err(error("SERVICE_DRAINING","服务正在退出"))).await?;continue;};
                 if let Err(e)=host.tx.try_send(Input::Request(request,work)){
                     if let Input::Request(r,_)=e.into_inner(){relay.respond(&r,Err(BUSY)).await?;}
                 }

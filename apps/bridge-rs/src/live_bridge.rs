@@ -5,7 +5,7 @@ use crate::{
     relay::{InstanceStatus, RelayConnection, RelayError, RelayRequest, ReplyError},
     thread_reader::{self, InstanceCatalog},
     windows_session::{ProcessIdentity, SharedPipe, direct_transport, verify_direct_owner},
-    worker::{PendingWork, RuntimeInstance, RuntimeSignals},
+    worker::{PendingWork, RuntimeInstance, RuntimeSignals, WorkKind},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -662,7 +662,7 @@ impl LiveBridge {
                     })?;
                     return crate::assistant_images::preview(paths, desktop.codex_home(), &data.value, &request.params);
                 }
-                let work=self.signals.enter().ok_or(ReplyError{
+                let work=self.signals.enter(WorkKind::Write).ok_or(ReplyError{
                     code:"SERVICE_DRAINING",message:"电脑连接服务正在收尾",
                 })?;
                 session.command(request,work).await

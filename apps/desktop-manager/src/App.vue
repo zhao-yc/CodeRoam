@@ -1,13 +1,49 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import Icon from './Icon.vue'
 import brandLogo from '../electron/tray.png'
 import { desktopApi } from './desktop-api'
-import type { ConfigSnapshot, ConfigValues, LogEntry, ManagerContext, RuntimeStatus } from './types'
+import type { ConfigSnapshot, ConfigValues, LogEntry, ManagerContext, RuntimeStatus, StopPrompt } from './types'
 
 type Page = 'overview' | 'config' | 'logs' | 'about'
 type ServiceSetting = 'backgroundSyncEnabled' | 'startupEnabled'
 const api = desktopApi()
+const stopPrompt = ref<StopPrompt | null>(null)
+const stopDialog = ref<HTMLDialogElement>()
+const stopLabels = {
+  stop: ['仍要停止服务吗？', '强制停止'],
+  restart: ['仍要重启服务吗？', '强制重启'],
+  switch: ['仍要切换配置吗？', '停止并切换'],
+  exit: ['仍要退出 CodeRoam 吗？', '停止并退出'],
+}
+const answering = ref(false)
+const answerError = ref('')
+
+// 托盘也可以触发确认。只展示后台本次给出的风险，默认焦点留给取消按钮。
+async function showStopPrompt(prompt: StopPrompt | null) {
+  stopDialog.value?.close()
+  stopPrompt.value = prompt
+  answering.value = false
+  answerError.value = ''
+  if (!prompt) return
+  confirmRestart.value = false
+  await nextTick()
+  if (stopPrompt.value?.id === prompt.id) stopDialog.value?.showModal()
+}
+
+async function answerStop(confirmed: boolean) {
+  const prompt = stopPrompt.value
+  if (!prompt || answering.value || !api?.answerStop) return
+  answering.value = true
+  try {
+    await api.answerStop(prompt.id, confirmed)
+  } catch {
+    if (stopPrompt.value?.id === prompt.id) {
+      answering.value = false
+      answerError.value = '无法提交停止确认，请重试'
+    }
+  }
+}
 const page = ref<Page>('overview')
 const context = ref<ManagerContext | null>(null)
 const status = ref<RuntimeStatus | null>(null)
@@ -262,7 +298,7 @@ async function restart() {
   confirmRestart.value = false; restarting.value = true; error.value = ''; feedback.value = ''
   invalidateStatus()
   try {
-    await api.restart()
+    if (await api.restart() === false) return
     if (!current(requestGeneration)) return
     restartPreviousPid.value = previousPid
     status.value = null
@@ -283,6 +319,7 @@ onMounted(async () => {
   if (!api) { loading.value = false; return }
   const requestGeneration = generation
   try {
+    await api.observeStop?.(showStopPrompt)
     const result = await api.getContext()
     if (!current(requestGeneration)) return
     context.value = result; await loadService()
@@ -295,6 +332,24 @@ onUnmounted(() => { alive = false; generation++; if (timer) clearInterval(timer)
 
 <template>
   <div class="app-shell">
+    <dialog ref="stopDialog" class="modal stop-dialog" aria-labelledby="stop-title"
+      aria-describedby="stop-impact" @cancel.prevent="answerStop(false)">
+      <template v-if="stopPrompt">
+        <div class="modal-icon"><Icon name="alert" :size="21" /></div>
+        <h2 id="stop-title">{{ stopLabels[stopPrompt.action][0] }}</h2>
+        <p v-if="stopPrompt.changed">操作状态已变化，请重新确认。</p>
+        <div id="stop-impact" class="modal-note">
+          <div v-if="stopPrompt.impact.running">正在执行的 {{ stopPrompt.impact.running }} 个 AI 任务可能中断。</div>
+          <div v-if="stopPrompt.impact.queued">队列中的 {{ stopPrompt.impact.queued }} 条消息将丢失。</div>
+          <div v-if="stopPrompt.impact.writes">{{ stopPrompt.impact.writes }} 个手机操作尚未完成，结果可能无法确认。</div>
+        </div>
+        <p v-if="answerError" role="alert">{{ answerError }}</p>
+        <div class="modal-actions">
+          <button autofocus class="button secondary" :disabled="answering" @click="answerStop(false)">取消</button>
+          <button class="button primary" :disabled="answering" @click="answerStop(true)">{{ stopLabels[stopPrompt.action][1] }}</button>
+        </div>
+      </template>
+    </dialog>
     <aside class="sidebar">
       <div class="brand"><img class="brand-mark" :src="brandLogo" alt="" /><div><strong>CodeRoam</strong><span>电脑连接管理</span></div></div>
       <div class="sidebar-label">工作空间</div>

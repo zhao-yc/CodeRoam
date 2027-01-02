@@ -8,7 +8,8 @@ pub(super) struct Queued {
     params: Value,
     selection: Value,
     state: &'static str,
-    work: Option<PendingWork>,
+    // 暂停、失败和取回编辑的内容也只在内存中，直到真正移出队列才释放。
+    work: PendingWork,
     permission: Value,
 }
 
@@ -45,7 +46,7 @@ impl Conversation {
         self.upsert(&response["turn"], false).map_err(|_| UNKNOWN)?;
         self.needs_guard = false;
         if self.current().is_some() {
-            self.busy = Some(work);
+            self.busy = Some(work.transition(WorkKind::Running));
         }
         Ok(())
     }
@@ -330,7 +331,6 @@ impl Server {
                     }
                     let s = self.sessions.get_mut(id).ok_or(MISSING)?;
                     s.queue[i].state = "editing";
-                    s.queue[i].work = None;
                     s.dirty = true;
                     return Ok(json!({"edited":true,"draft":draft,"queueId":p["queueId"]}));
                 }
@@ -407,7 +407,7 @@ impl Server {
                 params: p.clone(),
                 selection,
                 state: "queued",
-                work: Some(work),
+                work: work.transition(WorkKind::Queued),
                 permission: s.permissions["revision"].clone(),
             });
             s.dirty = true;
@@ -482,7 +482,7 @@ impl Server {
         s.dirty = true;
         match result {
             Ok(reply) => {
-                let work = s.queue.remove(i).work.ok_or(UNKNOWN)?;
+                let work = s.queue.remove(i).work;
                 s.started(&reply, work)?;
             }
             Err(LOST) => return Err(LOST),
@@ -490,7 +490,6 @@ impl Server {
                 for q in &mut s.queue {
                     if q.state == "queued" {
                         q.state = "paused";
-                        q.work = None;
                     }
                 }
                 if valid {

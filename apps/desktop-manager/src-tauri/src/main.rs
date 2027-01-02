@@ -6,7 +6,7 @@ mod manager_config;
 mod windows_migration;
 
 use coderoam_bridge::worker::{OwnedWorker, Role};
-use management::{context, initial_setup, monitor, stop_service};
+use management::{StopAction, context, initial_setup, monitor, stop_service};
 use manager_config::Worker;
 use std::{
     env,
@@ -35,6 +35,7 @@ struct DesktopState {
     tray_status: SyncMutex<Option<MenuItem<tauri::Wry>>>,
     worker: Mutex<Option<management::Running>>,
     transition: Mutex<()>,
+    stop_dialog: SyncMutex<management::StopDialog>,
     selection: SyncMutex<Option<Worker>>,
     observation: SyncMutex<management::Observation>,
     starting: AtomicBool,
@@ -72,7 +73,7 @@ fn is_managed_page(url: &tauri::Url) -> bool {
 
 fn reveal(app: &AppHandle) {
     let state = app.state::<DesktopState>();
-    if state.exiting.load(Ordering::SeqCst) {
+    if state.exiting.load(Ordering::SeqCst) && !management::awaiting_confirmation(&state) {
         return;
     }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
@@ -83,7 +84,10 @@ fn reveal(app: &AppHandle) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app.state::<DesktopState>();
-            if !state.exiting.load(Ordering::SeqCst) && create_window(&app).is_err() {
+            if (!state.exiting.load(Ordering::SeqCst) || management::awaiting_confirmation(&state))
+                && create_window(&app).is_err()
+            {
+                management::cancel_confirmation(&state);
                 eprintln!("管理窗口未能打开");
             }
             state.opening_window.store(false, Ordering::SeqCst);
@@ -135,6 +139,7 @@ fn create_window(app: &AppHandle) -> tauri::Result<()> {
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
+            management::cancel_confirmation(&window_to_hide.state::<DesktopState>());
             let _ = window_to_hide.hide();
         }
     });
@@ -201,7 +206,7 @@ fn handle_exit(app: &AppHandle, event: RunEvent) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<DesktopState>();
         let _operation = state.transition.lock().await;
-        if stop_service(&app, true).await.is_err() {
+        if !matches!(stop_service(&app, StopAction::Exit).await, Ok(true)) {
             state.exiting.store(false, Ordering::SeqCst);
             return;
         }
@@ -235,6 +240,8 @@ fn main() -> ExitCode {
             management::manager_status,
             management::manager_start,
             management::manager_stop,
+            management::manager_observe_stop,
+            management::manager_answer_stop,
             management::manager_restart,
             management::manager_choose_worker,
             management::manager_read_config,
