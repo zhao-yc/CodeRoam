@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { BridgeError, validateTurnInput } from '../../packages/protocol/contracts.mjs';
 import { MAX_IMAGES, validateImages } from '../../packages/protocol/images.mjs';
 import { normalizeConversation } from './conversation.mjs';
+import { imageResponse, readAssistantImages, readMessageImages } from './message-images.mjs';
 import { recentConversationPage, RECENT_CONVERSATION_OPTIONS } from './conversation-page.mjs';
 import { permissionState } from './permissions.mjs';
 import { unknown } from './cli-app-server.mjs';
@@ -100,16 +101,16 @@ export class CliConversation {
     return snapshot;
   }
 
-  /** 仅对当前订阅返回用户消息里的图片。单张上传预算小于一片，不使用桌面端的文件读取路径。 */
-  preview({messageId,imageIndex,chunkIndex}) {
+  /** 调用方已核对实例与订阅，只按消息编号从当前会话解析图片。 */
+  preview(params,home) {
+    const {messageId,imageIndex} = params;
     const turn = this.state.turns.findLast(t=>t.items.some(i=>i.id===messageId));
-    const item = turn?.items.find(i=>i.id===messageId && i.type==='userMessage');
-    const images = item?.content.filter(part=>part.type==='image').map(part=>part.url);
-    if (!images?.length || imageIndex !== undefined && !images[imageIndex])
-      throw new BridgeError('IMAGE_UNAVAILABLE','当前聊天记录中未找到可预览的图片');
-    if (imageIndex === undefined) return {images};
-    if (chunkIndex !== 0) throw bad();
-    return {imageCount:images.length,chunkCount:1,data:images[imageIndex]};
+    const item = turn?.items.find(i=>i.id===messageId);
+    if (item?.type === 'agentMessage' && item.phase !== 'analysis') {
+      return imageResponse(readAssistantImages(item.text,home,this.state,imageIndex),params);
+    }
+    const parts = item?.type === 'userMessage' ? item.content.filter(part=>part.type==='image') : [];
+    return imageResponse({imageCount:parts.length,images:readMessageImages(parts,imageIndex)},params);
   }
 
   upsert(turn, terminal = false) {

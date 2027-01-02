@@ -1,5 +1,6 @@
 import { sendWithChoices } from './message-choices.mjs';
 import { firstMessagePermissions, permissionState, readPermissions, updatePermissions } from './permissions.mjs';
+import { imageResponse } from './message-images.mjs';
 import { EventEmitter } from 'node:events';
 import { predictionTurnId } from './prediction-turn.mjs';
 import { randomUUID } from 'node:crypto';
@@ -286,14 +287,7 @@ export class DesktopAdapter extends EventEmitter {
     if(!message)message=findImage(await this.index?.readHistory?.(threadId,selection));
     // 异步读取结束后再次核对订阅，切换会话或设备断开后不返回原图。
     if(this.stopped||this.conversations.get(threadId)!==entry||!entry.watchers.has(deviceId)||entry.owner!==owner)throw new BridgeError('SUBSCRIPTION_CANCELED','这条聊天的同步已取消');
-    if(!message)throw new BridgeError('IMAGE_UNAVAILABLE','当前聊天记录中未找到可预览的图片');
-    // 每个回复片段小于协议上限；手机只能选择消息内的图片序号。
-    if(options.imageIndex !== undefined) {
-      const source=message.images[0], size=1024*1024, count=Math.ceil(source.length/size);
-      if(options.chunkIndex>=count)throw new BridgeError('BAD_PARAMS','图片分片编号超出范围');
-      return {imageCount:message.imageCount,chunkCount:count,data:source.slice(options.chunkIndex*size,(options.chunkIndex+1)*size)};
-    }
-    return {images:message.images};
+    return imageResponse(message,options);
   }
 
   /** 接收时校验设备订阅；已接受的已读确认独立完成，手机切页不能撤销。 */

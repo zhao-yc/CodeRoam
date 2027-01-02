@@ -1,5 +1,6 @@
 export type MarkdownRun = { text: string, bold: boolean, italic: boolean, strike: boolean, code: boolean, href: string }
-export type MarkdownRow = { cells: MarkdownRun[][] }
+export type MarkdownCellPart = { runs: MarkdownRun[], src: string, alt: string }
+export type MarkdownRow = { cells: MarkdownCellPart[][] }
 export type MarkdownBlock = { id: string, kind: string, runs: MarkdownRun[], depth: number, marker: string, level: number, language: string, code: string, rows: MarkdownRow[], src: string, alt: string }
 
 type TickSpan = { start: number, end: number, close: number }
@@ -328,7 +329,9 @@ function inlinePieces(source: string, nesting: number): InlinePiece[] {
         const destinationEnd = pairs[closing + 1]
         if (destinationEnd < 0) { item = textToken(source.slice(index)); end = source.length }
         else {
-          const href = linkDestination(source.slice(closing + 2, destinationEnd))
+          const target = source.slice(closing + 2, destinationEnd)
+          // 内部序号只用于图片，不能成为可打开的链接或直接传给网络图片组件。
+          const href = image && attachmentIndex(target) >= 0 ? target : linkDestination(target)
           end = destinationEnd + 1
           if (href.length == 0) item = textToken(source.slice(index, end))
           else {
@@ -459,15 +462,22 @@ function appendRun(runs: MarkdownRun[], run: MarkdownRun): void {
   runs.push(run)
 }
 
-function inlineRuns(source: string): MarkdownRun[] {
-  const pieces = inlinePieces(source, 0)
-  const runs: MarkdownRun[] = []
-  for (let index: number = 0; index < pieces.length; index++) {
-    const piece = pieces[index]
-    if (piece.src.length > 0) piece.run.text = piece.alt
-    appendRun(runs, piece.run)
+export function attachmentIndex(src: string): number {
+  return /^coderoam-image:[0-2]$/.test(src) ? parseInt(src.slice(-1)) : -1
+}
+
+// 单元格内连续文本由同一个行内组件排版，图片独立占位，保留前后说明及多图顺序。
+function cellParts(source: string): MarkdownCellPart[] {
+  const parts: MarkdownCellPart[] = []
+  let runs: MarkdownRun[] = []
+  for (const piece of inlinePieces(source, 0)) {
+    if (piece.src.length == 0) { appendRun(runs, piece.run); continue }
+    if (runs.length > 0) parts.push({ runs: runs, src: '', alt: '' })
+    parts.push({ runs: [], src: piece.src, alt: piece.alt })
+    runs = []
   }
-  return runs
+  if (runs.length > 0) parts.push({ runs: runs, src: '', alt: '' })
+  return parts
 }
 
 function pushBlock(blocks: MarkdownBlock[], block: MarkdownBlock): void {
@@ -621,7 +631,7 @@ function tableDivider(cells: string[], size: number): boolean {
 
 function tableRow(cells: string[], size: number): MarkdownRow {
   const result: MarkdownRow = { cells: [] }
-  for (let index: number = 0; index < size; index++) result.cells.push(inlineRuns(index < cells.length ? cells[index] : ''))
+  for (let index: number = 0; index < size; index++) result.cells.push(cellParts(index < cells.length ? cells[index] : ''))
   return result
 }
 

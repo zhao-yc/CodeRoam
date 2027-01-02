@@ -1,3 +1,4 @@
+mod assistant_images;
 mod cli;
 mod paired;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]

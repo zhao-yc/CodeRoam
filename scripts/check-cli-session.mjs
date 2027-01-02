@@ -180,6 +180,12 @@ const pictures = [
   'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFElEQVR4nGOoJxEwjGoY1TB8NQAAjTl9EJLDg8QAAAAASUVORK5CYII=',
 ].map(body=>'data:image/png;base64,'+body);
 let received,modelSawReference=false,modelSawFile=false;
+// 在真实 CLI 的合成回复中嵌入三列本地图片，覆盖流式快照、历史重开和第二实例。
+const assistantTable = '\n\n|甲|乙|丙|\n|---|---|---|\n|' + pictures.map((url,index)=>{
+  const file = path.join(cwd,'sample-'+index+'.png');
+  fs.writeFileSync(file,Buffer.from(url.split(',')[1],'base64'));
+  return '![图'+index+']('+file.replaceAll('\\','/')+')';
+}).join('|')+'|';
 let externalReply;
 async function observeExternal(directory,host) {
   let pending = Promise.withResolvers();
@@ -223,11 +229,12 @@ const model = http.createServer(async (req,res) => {
     {type:'message',role:'assistant',id:'msg_'+n,content:[],phase:'final_answer'};
   emit('response.output_item.added',{item,output_index:0});
   if (item.type === 'message') {
-    for (const delta of ['合成','回复']) {
+    const table = n === 1 || last?.content.some(part=>part.text==='第二实例') ? assistantTable : '';
+    for (const delta of ['合成','回复'+table]) {
       emit('response.output_text.delta',{item_id:item.id,output_index:0,content_index:0,delta});
       await delay(200);
     }
-    item.content = [{type:'output_text',text:'合成回复'}];
+    item.content = [{type:'output_text',text:'合成回复'+table}];
   }
   emit('response.output_item.done',{item,output_index:0});
   emit('response.completed',{response:{id,status:'completed',output:[item]}});
@@ -266,6 +273,18 @@ async function request(method,params={},extra={}) {
   return result.result;
 }
 const event = (match,label) => next(m=>m.type==='event' && match(m.snapshot),label);
+async function checkReplyImages(snapshot,extra={}) {
+  const row = snapshot.messages.find(m=>m.role==='assistant' && m.imageCount===3);
+  assert.ok(row,'助手本地图片应出现在快照中');
+  assert.deepEqual(row.text.split('\n').at(-1).split('|').slice(1,-1),pictures.map((_,i)=>'![图'+i+'](coderoam-image:'+i+')'));
+  assert.doesNotMatch(JSON.stringify(snapshot),/sample-\d\.png|data:image/);
+  for (const [imageIndex,data] of pictures.entries()) {
+    const part = await request('thread.images',{threadId:snapshot.threadId,messageId:row.id,imageIndex,chunkIndex:0},extra);
+    assert.deepEqual(part,{imageCount:3,chunkCount:1,data});
+  }
+  return row.id;
+}
+
 async function checkImages(snapshot,text,images,extra={}) {
   const row = snapshot.messages.find(m=>m.role==='user' && m.text===text && m.imageCount===images.length);
   assert.ok(row,'消息缺少图片数量或正文不符');
@@ -338,9 +357,10 @@ try {
   await assert.rejects(send('无效图片',['https://example.com/a.png']),/BAD_IMAGES/);
   await send('测试流式回复',pictures);
   await event(s=>s.messages.some(m=>m.text==='合成'),'增量');
-  const first = await event(s=>!s.activeTurnId && s.messages.some(m=>m.text==='合成回复'),'完整回复');
+  const first = await event(s=>!s.activeTurnId && s.messages.some(m=>m.text.startsWith('合成回复')),'完整回复');
   assert.deepEqual(received,pictures);
   await checkImages(first.snapshot,'测试流式回复',pictures);
+  await checkReplyImages(first.snapshot);
   assert.equal(calls,1);
   console.log('通过：普通启动、真实 CLI、首条图文、三图顺序、预览、权限、回环中转与增量');
   frames.length = 0;
@@ -374,12 +394,14 @@ try {
   const list = await request('threads.watch');
   assert.ok(list.threads.some(t=>t.id===threadId),'重启后列表缺少原聊天');
   const read = await request('thread.history',{threadId});
-  assert.ok(read.snapshot.messages.some(m=>m.text==='合成回复'));
+  assert.ok(read.snapshot.messages.some(m=>m.text.startsWith('合成回复') && m.imageCount===3));
   const restored = await request('thread.watch',{threadId,activate:true});
   assert.equal(restored.snapshot.threadId,threadId);
-  assert.ok(restored.snapshot.messages.some(m=>m.text==='合成回复'));
+  const replyId = await checkReplyImages(restored.snapshot);
   const messageId = await checkImages(restored.snapshot,'测试流式回复',pictures);
   const secondHost = {hostId:other.id,expectedGeneration:other.instanceGeneration};
+  const readReply = {threadId,messageId:replyId,imageIndex:0,chunkIndex:0};
+  await assert.rejects(request('thread.images',readReply,secondHost),/THREAD_NOT_FOUND/);
   await assert.rejects(request('thread.images',{threadId,messageId,imageIndex:0,chunkIndex:0},secondHost),/THREAD_NOT_FOUND/);
   frames.length = 0;
   const one = pictures.slice(1,2);
@@ -388,6 +410,7 @@ try {
   assert.deepEqual(received,one);
   await checkImages(continued.snapshot,'',one);
   await request('thread.unwatch',{threadId});
+  await assert.rejects(request('thread.images',readReply),/THREAD_NOT_FOUND/);
   await assert.rejects(request('thread.images',{threadId,messageId,imageIndex:0,chunkIndex:0}),/THREAD_NOT_FOUND/);
   frames.length = 0;
   const otherId = (await request('thread.create',{projectId},secondHost)).threadId;
@@ -397,6 +420,8 @@ try {
   const otherReply = await event(s=>s.threadId===otherId && !s.activeTurnId && s.messages.some(m=>m.role==='assistant'),'第二实例图文');
   assert.deepEqual(received,one);
   await checkImages(otherReply.snapshot,'第二实例',one,secondHost);
+  await checkReplyImages(otherReply.snapshot,secondHost);
+  console.log('通过：普通启动、多实例恢复与第二实例助手表格三图，拒绝跨实例及退订读取');
   await checkFeatures(projectId,secondHost);
   console.log('通过：多实例重启读回、纯图片续聊、第二实例新建图文，拒绝跨实例及取消订阅后读取');
 } finally {

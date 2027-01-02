@@ -104,6 +104,8 @@ test('消息默认加载缩略图，点击才预览，重连可重试且卸载�
 
 test('助手图片入口不打断正文与用户文字的互斥渲染',()=>{
   const page=fs.readFileSync('apps/mobile/components/chat-detail/chat-detail.uvue','utf8');
-  assert.match(page,/<markdown-body[^\n]+\n\s*<text v-else-if=/);
+  assert.match(page,/<markdown-body[^\n]+>\s*<template #attachment="picture">[\s\S]*?<\/markdown-body>\s*<text v-else-if=/);
+  assert.match(page,/:image-index="picture.index"/);
+  assert.ok(page.includes("!entry.text.includes('](coderoam-image:')"),'正文配图不能在下方重复加载');
   assert.match(page,/<text v-else-if=[^\n]+\n\s*<message-images v-if="entry.role == 'assistant'/);
 });

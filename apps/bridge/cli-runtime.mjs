@@ -461,7 +461,7 @@ export class CliRuntime extends EventEmitter {
     }
     if (method === 'thread.permissions.read' || method === 'thread.settings.read' || method === 'thread.images') {
       if (!session?.devices.has(deviceId)) throw missing();
-      if (method === 'thread.images') return session.preview(p);
+      if (method === 'thread.images') return session.preview(p,this.instance.codexHome);
       if (method === 'thread.permissions.read') return session.permissions();
       return imageSettings(executionSettings(session.state),session.supportsImages);
     }

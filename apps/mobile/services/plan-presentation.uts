@@ -40,7 +40,9 @@ export function planPresentation(source: string): PlanPresentation {
     let text = block.runs.map((run): string => run.text).join('')
     if (block.kind == 'code') text = block.code
     if (block.kind == 'image') text = block.alt
-    if (block.kind == 'table') text = block.rows.map((row): string => row.cells.map((cell): string => cell.map((run): string => run.text).join('')).join(' · ')).join('；')
+    if (block.kind == 'table') text = block.rows.map((row): string => row.cells.map((cell): string =>
+      cell.map((part): string => part.src.length > 0 ? part.alt : part.runs.map((run): string => run.text).join('')).join('')
+    ).join(' · ')).join('；')
     if (text.trim().length > 0) { parts.push(text.trim()); length += text.length }
   }
   return { title, excerpt: parts.join(' ').slice(0, 320) }

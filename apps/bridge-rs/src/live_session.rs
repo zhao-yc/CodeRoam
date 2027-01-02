@@ -114,6 +114,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> LiveSession<S> {
         Ok(project(state))
     }
 
+    pub(crate) fn snapshot_with_files(
+        &self,
+    ) -> Result<(Value, crate::assistant_images::Files), IpcError> {
+        let (state, _) = self.current.as_ref().ok_or(IpcError::Unverified)?;
+        Ok(project_with_files(state, |_| 0))
+    }
+
     pub(crate) async fn next_snapshot(&mut self) -> Result<Value, IpcError> {
         loop {
             let frame = self.input.recv().await.ok_or(IpcError::Unavailable)?;
@@ -588,8 +595,17 @@ pub(crate) fn project(state: &Value) -> Value {
     project_with_images(state, |_| 0)
 }
 
-/// CLI 只投影已校验的用户图片数量。桌面 IPC 没有对应的读取通道，不接受原始帧自报的图片数量。
+/// 用户图片数量仅由已校验的 CLI 输入提供，不信任桌面原始帧自报的数量。
 pub(crate) fn project_with_images(state: &Value, count: impl Fn(&Value) -> usize) -> Value {
+    project_with_files(state, count).0
+}
+
+/// 图片索引与可见快照一起生成，路径只留在电脑内存，重复编号和截断使用同一套规则。
+pub(crate) fn project_with_files(
+    state: &Value,
+    count: impl Fn(&Value) -> usize,
+) -> (Value, crate::assistant_images::Files) {
+    let mut files = crate::assistant_images::Files::new();
     let turns = turns(state);
     let active = active_turn(&turns);
     let mut visible = VecDeque::new();
@@ -614,7 +630,16 @@ pub(crate) fn project_with_images(state: &Value, count: impl Fn(&Value) -> usize
                 continue;
             }
             let text = visible_text(content, budget.min(32000));
-            let image_count = if role == "user" { count(item) } else { 0 };
+            let (text, image_count) = if role == "user" {
+                (text, count(item))
+            } else {
+                let (body, paths) = crate::assistant_images::extract(text);
+                let n = paths.len();
+                if n > 0 {
+                    files.insert(id.to_owned(), paths);
+                }
+                (body, n)
+            };
             if text.is_empty() && image_count == 0 {
                 continue;
             }
@@ -642,13 +667,16 @@ pub(crate) fn project_with_images(state: &Value, count: impl Fn(&Value) -> usize
             .unwrap_or("请核对桌面聊天后选择是否允许").chars().take(6000).collect::<String>(),
         "cwd":approval.params["cwd"].as_str().unwrap_or(""),
     })).take(64).collect();
-    json!({
-        "threadId":state["id"], "title":state["title"].as_str().or_else(|| state["fallbackSearchTitle"].as_str()).unwrap_or("未命名聊天"),
-        "cwd":state["cwd"].as_str().unwrap_or(""),
-        "status": state["threadRuntimeStatus"]["type"].as_str().unwrap_or(if active.is_empty() {"idle"} else {"active"}),
-        "activeTurnId":active, "messages":visible, "approvals":pending, "turns":[], "questionGroups":[],
-        "updatedAt":now_ms(),
-    })
+    (
+        json!({
+            "threadId":state["id"], "title":state["title"].as_str().or_else(|| state["fallbackSearchTitle"].as_str()).unwrap_or("未命名聊天"),
+            "cwd":state["cwd"].as_str().unwrap_or(""),
+            "status": state["threadRuntimeStatus"]["type"].as_str().unwrap_or(if active.is_empty() {"idle"} else {"active"}),
+            "activeTurnId":active, "messages":visible, "approvals":pending, "turns":[], "questionGroups":[],
+            "updatedAt":now_ms(),
+        }),
+        files,
+    )
 }
 
 fn visible_text(value: &Value, limit: usize) -> String {

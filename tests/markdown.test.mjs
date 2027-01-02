@@ -11,7 +11,7 @@ const { parseMarkdown, safeWebUrl } = await import(`data:text/javascript;base64,
 const text = block => block.runs.map(run => run.text).join('');
 const runs = input => parseMarkdown(input).flatMap(block => block.runs);
 const links = input => runs(input).filter(run => run.href !== '');
-const cellText = cell => cell.map(run => run.text).join('');
+const cellText = cell => cell.flatMap(part => part.runs).map(run => run.text).join('');
 
 test('空输入和空白没有虚假块，固定接口的全部字段均初始化', () => {
   assert.deepEqual(parseMarkdown(''), []);
@@ -28,7 +28,7 @@ test('空输入和空白没有虚假块，固定接口的全部字段均初始�
     for (const field of ['depth', 'level']) assert.equal(typeof block[field], 'number');
     assert.ok(Array.isArray(block.rows));
     assert.ok(Array.isArray(block.runs));
-    for (const run of [...block.runs, ...block.rows.flatMap(row => row.cells.flat())]) {
+    for (const run of [...block.runs, ...block.rows.flatMap(row => row.cells.flat().flatMap(part=>part.runs))]) {
       assert.deepEqual(Object.keys(run).sort(), runFields);
       assert.equal(typeof run.text, 'string');
       assert.equal(typeof run.href, 'string');
@@ -278,11 +278,22 @@ test('表格对齐分割、转义管道、代码管道、行内样式和链接�
   const table = blocks[0];
   assert.equal(table.kind, 'table');
   assert.deepEqual(table.rows.map(row => row.cells.map(cellText)), [['左', '中', '右'], ['粗体', 'a|b', '文档'], ['转义|管道', '删除', 'https://example.org。']]);
-  assert.equal(table.rows[1].cells[0][0].bold, true);
-  assert.equal(table.rows[1].cells[1][0].code, true);
-  assert.equal(table.rows[1].cells[1][0].href, '');
-  assert.equal(table.rows[1].cells[2][0].href, 'https://example.com');
-  assert.equal(table.rows[2].cells[1][0].strike, true);
+  assert.equal(table.rows[1].cells[0][0].runs[0].bold, true);
+  assert.equal(table.rows[1].cells[1][0].runs[0].code, true);
+  assert.equal(table.rows[1].cells[1][0].runs[0].href, '');
+  assert.equal(table.rows[1].cells[2][0].runs[0].href, 'https://example.com');
+  assert.equal(table.rows[2].cells[1][0].runs[0].strike, true);
+});
+
+test('表格及段落中的图片保留所在列和顺序，内部编号不用于普通链接', () => {
+  const [table, image] = parseMarkdown('| 甲 | 乙 | 丙 |\n|---|---|---|\n|前![图一](coderoam-image:0)后|![图二](coderoam-image:1)|![图三](https://example.com/a.png)|\n\n![图四](coderoam-image:2)');
+  const cells = table.rows[1].cells;
+  assert.deepEqual(cells.map(cell=>cell.map(p=>p.src || p.runs[0].text)), [['前','coderoam-image:0','后'],['coderoam-image:1'],['https://example.com/a.png']]);
+  assert.equal(cells[1][0].alt,'图二');
+  assert.equal(image.kind,'image');
+  assert.equal(image.src,'coderoam-image:2');
+  assert.equal(links('[链接](coderoam-image:1)').length,0);
+  assert.equal(parseMarkdown('![越界](coderoam-image:3)')[0].kind,'paragraph');
 });
 
 test('表格可省外侧管道，缺列补空，多列截断，空单元格不丢失', () => {

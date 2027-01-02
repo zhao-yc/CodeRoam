@@ -620,7 +620,7 @@ impl Instance {
                     if !only(p, &["threadId", "messageId", "imageIndex", "chunkIndex"]) {
                         return Err(BAD);
                     }
-                    images::preview(s, p)
+                    images::message_preview(s, &server.home, p)
                 } else {
                     Ok(server.options(&s.settings, s.supports_images))
                 }

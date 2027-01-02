@@ -62,6 +62,30 @@ function fixture(t,options={}) {
   return hub.refresh().then(()=>({hub,request,root,instances,frames,server:instances[0],threadId:instances[0].thread.id}));
 }
 
+test('CLI 助手表格保留三列，按订阅取图，拒绝读取其他聊天的可视化目录',async t=>{
+  const {root,server,threadId,request}=await fixture(t);
+  const files=[threadId,randomUUID(),threadId].map((id,i)=>{
+    const folder=path.join(root,'visualizations','2026','01','01',id);
+    fs.mkdirSync(folder,{recursive:true});
+    const file=path.join(folder,'图 ('+i+').png');
+    fs.copyFileSync('apps/mobile/static/icons/check-dark.png',file);
+    return file;
+  });
+  const text='|一|二|三|\n|---|---|---|\n|'+files.map((file,i)=>'![图'+i+'](<'+file+'>)').join('|')+'|';
+  server.thread.turns=[{id:'turn',status:'completed',items:[{type:'agentMessage',id:'reply',phase:'final_answer',text}]}];
+  const {snapshot}=await request('thread.watch',{threadId});
+  const row=snapshot.messages[0];
+  assert.equal(row.imageCount,3);
+  assert.equal(row.text.split('\n')[2],'|![图0](coderoam-image:0)|![图1](coderoam-image:1)|![图2](coderoam-image:2)|');
+  assert.doesNotMatch(JSON.stringify(snapshot),/visualizations|data:image/);
+  const q={threadId,messageId:row.id,imageIndex:0,chunkIndex:0};
+  assert.equal((await request('thread.images',q)).data,'data:image/png;base64,'+fs.readFileSync(files[0],'base64'));
+  await assert.rejects(request('thread.images',{...q,imageIndex:1}),{code:'IMAGE_UNAVAILABLE'});
+  assert.equal((await request('thread.images',{...q,imageIndex:2})).imageCount,3);
+  await request('thread.unwatch',{threadId});
+  await assert.rejects(request('thread.images',q),{code:'THREAD_NOT_FOUND'});
+});
+
 test('CLI 预取只读，已占用时跟随原聊天，拒绝错误归属和写操作',async t=>{
   const {request,server,threadId} = await fixture(t);
   const read = await request('thread.history',{threadId,view:'prefetch'});

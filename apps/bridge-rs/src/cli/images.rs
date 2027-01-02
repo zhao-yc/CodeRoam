@@ -70,7 +70,19 @@ pub(super) fn from_content(content: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-/// 调用前已校验实例代次及手机订阅。按快照中的消息编号选图，每张图片小于协议的单片上限。
+/// 使用当前实例和可见消息重新定位助手原图，不能按手机输入的路径读取文件。
+pub(super) fn message_preview(session: &Conversation, home: &Path, p: &Value) -> Result<Value> {
+    let id = identifier(&p["messageId"]).ok_or(BAD)?;
+    let (snapshot, files) = crate::live_session::project_with_files(&session.state, |item| {
+        item["images"].as_array().map_or(0, Vec::len)
+    });
+    if let Some(paths) = files.get(id) {
+        return crate::assistant_images::preview(paths, home, &snapshot, p);
+    }
+    preview(session, p)
+}
+
+/// 调用前已校验实例代次及手机订阅。按快照中的消息编号选取用户内嵌图片。
 pub(super) fn preview(session: &Conversation, p: &Value) -> Result<Value> {
     let id = identifier(&p["messageId"]).ok_or(BAD)?;
     let unavailable = error("IMAGE_UNAVAILABLE", "当前聊天记录中未找到可预览的图片");

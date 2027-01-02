@@ -6,18 +6,51 @@ import {MAX_IMAGE_BYTES, validateImages} from '../../packages/protocol/images.mj
 /** 仅从桌面回复的 Markdown 图片语法提取本地附件；代码示例不作为文件读取。 */
 export function assistantImages(text) {
   const parts = [];
-  const masked = text.replace(/(`{3,}|~{3,})[^\n]*\n[\s\S]*?\1|`+[^`\n]*`+/g, match => ' '.repeat(match.length));
-  const pattern = /!\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|([^\n]*?))\s*\)/g;
-  const replacements = [];
-  for (const match of masked.matchAll(pattern)) {
-    let file = (match[2] ?? match[3]).trim();
-    if (!path.isAbsolute(file) || /^\\\\|^\/\//.test(file)) continue;
-    if (parts.length < 3) parts.push({type:'localImage',path:file});
-    replacements.push({start:match.index,end:match.index+match[0].length});
-  }
-  // 路径仅留在桌面快照中，手机正文不包含本地图片地址。
-  for (const replacement of replacements.reverse()) text = text.slice(0,replacement.start) + '\n' + text.slice(replacement.end);
+  const pattern = /`{3,}[\s\S]*?(?:`{3,}|$)|~{3,}[\s\S]*?(?:~{3,}|$)|`+[^`\n]*`+|\\!|!\[([^\]\n]*)\]\([ \t]*(?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+))[ \t]*\)/g;
+  // 只用消息内序号替换目标，不能插入换行，否则 Markdown 表格会被从单元格处截断。
+  text = text.replace(pattern, (match,alt,angle,plain) => {
+    if (alt === undefined) return match;
+    const file = (angle ?? plain).trim();
+    if (!path.isAbsolute(file) || /^[\\/]{2}/.test(file)) return match;
+    if (parts.length >= 3 || !/\.jpe?g$|\.png$/i.test(file)) return `[${alt} · 暂不支持预览]`;
+    const index = parts.push({type:'localImage',path:file}) - 1;
+    return `![${alt}](coderoam-image:${index})`;
+  });
   return {text,parts};
+}
+
+/** CLI 回复只能访问本项目或当前实例内属于本聊天的可视化图片，路径始终来自电脑。 */
+export function readAssistantImages(text, home, state, imageIndex) {
+  const {parts} = assistantImages(text);
+  const selected = imageIndex === undefined ? parts : parts.slice(imageIndex,imageIndex+1);
+  const inside = (root,file) => {
+    const relative = path.relative(root,file);
+    return relative && relative !== '..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative);
+  };
+  for (const part of selected) {
+    let allowed = false;
+    try {
+      const file = fs.realpathSync(part.path);
+      const root = ['visualizations','generated_images'].map(dir=>path.join(home,dir)).find(dir=>inside(dir,part.path));
+      if (root) {
+        const dir = fs.realpathSync(root);
+        allowed = inside(dir,file) && path.relative(dir,file).split(path.sep).includes(state.id);
+      } else if (path.isAbsolute(state.cwd) && path.dirname(state.cwd) !== state.cwd && inside(state.cwd,part.path)) {
+        allowed = inside(fs.realpathSync(state.cwd),file);
+      }
+    } catch { /* 不把系统异常中的路径带到手机。 */ }
+    if (!allowed) throw new BridgeError('IMAGE_UNAVAILABLE','电脑上的原图不存在或无法预览');
+  }
+  return {imageCount:parts.length,images:readMessageImages(parts,imageIndex)};
+}
+
+/** 桌面和 CLI 共用同一分片边界，整图接口仍使用原有的小图预算。 */
+export function imageResponse(message,{imageIndex,chunkIndex}) {
+  if (!message?.images?.length) throw new BridgeError('IMAGE_UNAVAILABLE','当前聊天记录中未找到可预览的图片');
+  if (imageIndex === undefined) return {images:message.images};
+  const source=message.images[0], size=1024*1024, count=Math.ceil(source.length/size);
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= count) throw new BridgeError('BAD_PARAMS','图片分片编号超出范围');
+  return {imageCount:message.imageCount,chunkCount:count,data:source.slice(chunkIndex*size,(chunkIndex+1)*size)};
 }
 
 /** 仅读取桌面会话记录中的本地图片，不接受手机提供路径或网络地址。 */

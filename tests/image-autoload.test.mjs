@@ -6,6 +6,19 @@ import vm from 'node:vm';
 import {stripTypeScriptTypes} from 'node:module';
 
 const settle=()=>new Promise(setImmediate);
+
+test('单元格按消息内序号独立取图，切换序号后丢弃上一格迟到的分片',async()=>{
+  const f=fixture({ready:true,imageIndex:2,assistant:true});
+  await settle();
+  assert.equal(f.requests[0].params.imageIndex,2);
+  f.props.imageIndex=1;f.flush();await settle();
+  f.requests[0].resolve({chunkCount:1,data:'old'});
+  f.requests[1].resolve({chunkCount:2,data:'first'});await settle();
+  assert.deepEqual(f.requests.map(r=>[r.params.imageIndex,r.params.chunkIndex]),[[2,0],[1,0],[1,1]]);
+  f.requests[2].resolve({chunkCount:2,data:'second'});await settle();
+  assert.deepEqual(Array.from(f.sources.value),['firstsecond']);
+  f.preview(f.sources.value[0]);assert.equal(f.previews[0].current,'firstsecond');
+});
 /** 运行真实组件并手动推进响应式侦听，稳定复现缓存先出现、订阅回执后到的时序。 */
 function fixture(options={}){
   const props={hostId:'host',threadId:'thread',messageId:'image',connected:true,ready:false,subscriptionRevision:0,scopeId:'pairing-a',count:1,...options};

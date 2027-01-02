@@ -6,7 +6,21 @@
         <view class="code-header"><text class="code-language">{{ block.language.length > 0 ? block.language : '代码' }}</text><button class="code-copy" aria-label="复制代码" @click.stop="copyCode(block.code)">复制</button></view>
         <scroll-view direction="horizontal" class="code-scroll" @touchstart.stop="beginReading" @touchend.stop="endReading" @touchcancel.stop="endReading"><text class="code-text" selectable>{{ block.code }}</text></scroll-view>
       </template>
-      <scroll-view v-else-if="block.kind == 'table'" direction="horizontal" class="table-scroll" @touchstart.stop="beginReading" @touchend.stop="endReading" @touchcancel.stop="endReading"><view class="table-content" :style="{ minWidth: tableWeights[blockIndex].length * 104 + 'px' }"><view v-for="(row, rowIndex) in block.rows" :key="rowIndex" :class="['table-row', rowIndex == 0 ? 'table-heading' : '']"><view v-for="(cell, cellIndex) in row.cells" :key="cellIndex" class="table-cell" :style="{ flexGrow: tableWeights[blockIndex][cellIndex] }"><markdown-inline :runs="cell" :strong="rowIndex == 0" /></view></view></view></scroll-view>
+      <scroll-view v-else-if="block.kind == 'table'" direction="horizontal" class="table-scroll" @touchstart.stop="beginReading" @touchend.stop="endReading" @touchcancel.stop="endReading">
+        <view class="table-content" :style="{ minWidth: tableWeights[blockIndex].length * 104 + 'px' }">
+          <view v-for="(row, rowIndex) in block.rows" :key="rowIndex" :class="['table-row', rowIndex == 0 ? 'table-heading' : '']">
+            <view v-for="(cell, cellIndex) in row.cells" :key="cellIndex" class="table-cell" :style="{ flexGrow: tableWeights[blockIndex][cellIndex] }">
+              <template v-for="(part, partIndex) in cell" :key="partIndex">
+                <markdown-inline v-if="part.src.length == 0" :runs="part.runs" :strong="rowIndex == 0" />
+                <slot v-else-if="attachmentIndex(part.src) >= 0" name="attachment" :index="attachmentIndex(part.src)" :alt="part.alt" :table="true"><text>{{ part.alt }}</text></slot>
+                <image v-else-if="failedImages.indexOf(part.src) < 0" class="md-image" :src="part.src" mode="aspectFit" :aria-label="part.alt.length > 0 ? part.alt : '预览图片'" @load="imageLayout" @error="imageFailed(part.src)" @click.stop="previewImage(part.src)" />
+                <text v-else class="image-error" @click.stop="retryImage(part.src)">图片加载失败，点击重试</text>
+              </template>
+            </view>
+          </view>
+        </view>
+      </scroll-view>
+      <slot v-else-if="block.kind == 'image' && attachmentIndex(block.src) >= 0" name="attachment" :index="attachmentIndex(block.src)" :alt="block.alt" :table="false"><text>{{ block.alt }}</text></slot>
       <view v-else-if="block.kind == 'image'" class="image-frame"><image v-if="failedImages.indexOf(block.src) < 0" :src="block.src" mode="aspectFit" class="md-image" :aria-label="block.alt.length > 0 ? block.alt : '预览图片'" @load="imageLayout" @error="imageFailed(block.src)" @click.stop="previewImage(block.src)" /><text v-else class="image-error" @click.stop="retryImage(block.src)">{{ block.alt.length > 0 ? block.alt + ' · ' : '' }}图片加载失败，点击重试</text></view>
       <view v-else-if="block.kind == 'list'" class="list-line"><text class="list-marker">{{ block.marker == '-' || block.marker == '+' || block.marker == '*' ? '•' : block.marker }}</text><markdown-inline class="list-content" :runs="block.runs" /></view>
       <view v-else :class="['text-block', block.kind == 'heading' ? 'heading-' + block.level : '']"><markdown-inline :runs="block.runs" :level="block.kind == 'heading' ? block.level : 0" /></view>
@@ -15,7 +29,7 @@
 </template>
 <script setup lang="uts">
 import { computed, ref, watch, nextTick } from 'vue'
-import { parseMarkdown, MarkdownBlock } from '../../services/markdown.uts'
+import { parseMarkdown, MarkdownBlock, attachmentIndex } from '../../services/markdown.uts'
 import MarkdownInline from '../markdown-inline/markdown-inline.uvue'
 const props = defineProps<{ source: string }>()
 const emit = defineEmits<{ (event: 'beforelayout'): void, (event: 'layout'): void, (event: 'reading', active: boolean): void }>()
@@ -29,7 +43,9 @@ const tableWeights = computed((): number[][] => blocks.value.map((block: Markdow
     let length = 12
     for (const row of block.rows) {
       let cellLength = 0
-      for (const run of row.cells[column]) cellLength += run.text.length
+      for (const part of row.cells[column]) {
+        for (const run of part.runs) cellLength += run.text.length
+      }
       length = Math.max(length, Math.min(cellLength, 24))
     }
     weights.push(length)
@@ -42,7 +58,18 @@ watch((): string => props.source, () => { emit('beforelayout'); nextTick(() => {
 function imageLayout() { nextTick(() => { emit('layout') }) }
 function imageFailed(id: string) { emit('beforelayout'); if (failedImages.value.indexOf(id) < 0) failedImages.value.push(id); imageLayout() }
 function retryImage(id: string) { emit('beforelayout'); failedImages.value = failedImages.value.filter((value: string): boolean => value != id); imageLayout() }
-function previewImage(src: string) { uni.previewImage({ urls: blocks.value.filter((block: MarkdownBlock): boolean => block.kind == 'image').map((block: MarkdownBlock): string => block.src), current: src }) }
+function previewImage(src: string) {
+  const urls: string[] = []
+  for (const block of blocks.value) {
+    if (block.kind == 'image' && attachmentIndex(block.src) < 0) urls.push(block.src)
+    for (const row of block.rows) {
+      for (const cell of row.cells) {
+        for (const part of cell) if (part.src.length > 0 && attachmentIndex(part.src) < 0) urls.push(part.src)
+      }
+    }
+  }
+  uni.previewImage({ urls: urls, current: src })
+}
 // 复制解析器保留的原始代码，横向阅读不触发时间线跟随。
 function copyCode(code: string) { uni.setClipboardData({ data: code }) }
 function beginReading() { emit('reading', true) }

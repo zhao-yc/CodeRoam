@@ -204,6 +204,7 @@ struct Host {
 struct Snapshot {
     seq: u64,
     value: Value,
+    files: crate::assistant_images::Files,
 }
 
 struct Command {
@@ -244,9 +245,11 @@ impl Session {
         .await
         .map_err(|_| NOT_READY)?
         .map_err(|_| NOT_READY)?;
+        let (value, files) = link.snapshot_with_files().map_err(|_| NOT_READY)?;
         let first = Snapshot {
             seq: 1,
-            value: link.snapshot().map_err(|_| NOT_READY)?,
+            value,
+            files,
         };
         let (publisher, updates) = watch::channel(first.clone());
         let (commands, inbox) = mpsc::channel(4);
@@ -333,11 +336,12 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         };
         if changed {
-            let Ok(value) = link.snapshot() else { continue };
-            if value != published.value {
+            let Ok((value, files)) = link.snapshot_with_files() else { continue };
+            if value != published.value || files != published.files {
                 published = Snapshot {
                     seq: published.seq + 1,
                     value,
+                    files,
                 };
                 publisher.send_replace(published.clone());
             }
@@ -573,7 +577,7 @@ impl LiveBridge {
         }
         if !matches!(
             request.method.as_str(),
-            "thread.watch" | "thread.unwatch" | "turn.send" | "approval.reply"
+            "thread.watch" | "thread.unwatch" | "thread.images" | "turn.send" | "approval.reply"
         ) {
             return Err(NOT_ALLOWED);
         }
@@ -633,7 +637,7 @@ impl LiveBridge {
                 }
                 Ok(json!({ "ok":true }))
             }
-            "turn.send" | "approval.reply" => {
+            "thread.images" | "turn.send" | "approval.reply" => {
                 if host.direct {
                     timeout(
                         Duration::from_secs(3),
@@ -648,6 +652,16 @@ impl LiveBridge {
                     .get(&key)
                     .filter(|item| item.devices.contains(&request.device_id))
                     .ok_or(NOT_READY)?;
+                if request.method == "thread.images" {
+                    if session.task.is_finished() { return Err(NOT_READY); }
+                    let desktop = host.desktop.as_ref().ok_or(NOT_READY)?;
+                    let id = request.params["messageId"].as_str().ok_or(BAD_PARAMS)?;
+                    let data = session.updates.borrow();
+                    let paths = data.files.get(id).ok_or(ReplyError {
+                        code: "IMAGE_UNAVAILABLE", message: "当前聊天记录中未找到可预览的图片",
+                    })?;
+                    return crate::assistant_images::preview(paths, desktop.codex_home(), &data.value, &request.params);
+                }
                 let work=self.signals.enter().ok_or(ReplyError{
                     code:"SERVICE_DRAINING",message:"电脑连接服务正在收尾",
                 })?;

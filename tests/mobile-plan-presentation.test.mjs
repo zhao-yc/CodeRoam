@@ -79,6 +79,7 @@ test('长预览有界，代码和表格仍能预览，时间线保留方案类�
   const entry = f.executionTimeline([{ id:'plan',role:'assistant',kind:'planImplementation',text:source,turnId:'turn' }])[0];
   assert.equal(entry.kind, 'planImplementation');assert.equal(entry.text, source);
   assert.ok(f.planPresentation('```text\n示例代码\n```').excerpt.includes('示例代码'));
+  assert.ok(f.planPresentation('| 图例 |\n| --- |\n| 说明![示例图](coderoam-image:0) |').excerpt.includes('说明示例图'));
   assert.ok(f.planPresentation('| 名称 | 状态 |\n| --- | --- |\n| 示例 | 待确认 |').excerpt.includes('待确认'));
 });
 
