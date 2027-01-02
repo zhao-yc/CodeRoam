@@ -266,6 +266,10 @@ impl Instance {
         let s = server.sessions.get_mut(id).ok_or(MISSING)?;
         owned.devices = std::mem::take(&mut s.devices);
         owned.uploads = std::mem::take(&mut s.uploads);
+        // 仅同一聊天、末轮和权限均未变时沿用本设备的确认，避免短暂释放写锁导致每轮都须确认。
+        if owned.permissions == s.permissions {
+            owned.full_access_devices = std::mem::take(&mut s.full_access_devices);
+        }
         owned.needs_guard = s.needs_guard;
         owned.dirty = true;
         *s = owned;
@@ -297,6 +301,7 @@ impl Instance {
         let mut snapshot = session.snapshot();
         let observing = session.read_only();
         if read {
+            snapshot["supportsPermissionSettings"] = json!(false);
             snapshot["liveReadOnly"] = json!(false);
             snapshot["readOnly"] = json!(true);
             snapshot["approvals"] = json!([]);
@@ -394,6 +399,19 @@ impl Instance {
             "thread.settings.update" if only(p, &["threadId", "changes"]) => {
                 return server.settings_update(id, &p["changes"]).await;
             }
+            "thread.permissions.update"
+                if only(
+                    p,
+                    &[
+                        "threadId",
+                        "mode",
+                        "expectedRevision",
+                        "confirmedFullAccess",
+                    ],
+                ) =>
+            {
+                return server.change_permissions(id, p, &r.device_id).await;
+            }
             "question.reply" if only(p, &["threadId", "turnId", "questionGroupId", "answers"]) => {
                 server.reply_question(id, p).await?
             }
@@ -490,6 +508,10 @@ impl Instance {
                 let cwd = self.project(server, p).await?;
                 server.plugins(&cwd).await
             }
+            "thread.create.permissions" if only(p, &["projectId"]) => {
+                let cwd = self.project(server, p).await?;
+                server.permission_options(&cwd, None).await
+            }
             "thread.plugins.read" if only(p, &["threadId"]) => {
                 let s = server
                     .sessions
@@ -564,6 +586,7 @@ impl Instance {
                 let id = thread_id(&p["threadId"])?;
                 if let Some(s) = server.sessions.get_mut(id) {
                     s.devices.remove(&r.device_id);
+                    s.full_access_devices.remove(&r.device_id);
                     s.touched = Instant::now();
                     if s.observer.is_some() && s.devices.is_empty() {
                         // 跟随记录不持有执行管道，最后一台设备离开时可直接停止。
@@ -572,7 +595,22 @@ impl Instance {
                 }
                 Ok(json!({"ok":true}))
             }
-            "thread.permissions.read" | "thread.settings.read" | "thread.images" => {
+            "thread.permissions.read" if only(p, &["threadId"]) => {
+                let id = thread_id(&p["threadId"])?;
+                server
+                    .sessions
+                    .get(id)
+                    .filter(|s| s.devices.contains(&r.device_id))
+                    .ok_or(MISSING)?;
+                // 空闲时执行进程已释放。仅显式打开权限菜单时核对原会话，不能用历史推测有效权限。
+                self.acquire(server, id).await?;
+                let cwd = server.sessions[id].state["cwd"]
+                    .as_str()
+                    .ok_or(BAD)?
+                    .to_owned();
+                server.permission_options(&cwd, Some(id)).await
+            }
+            "thread.settings.read" | "thread.images" => {
                 let s = server
                     .sessions
                     .get(thread_id(&p["threadId"])?)
@@ -583,8 +621,6 @@ impl Instance {
                         return Err(BAD);
                     }
                     images::preview(s, p)
-                } else if r.method == "thread.permissions.read" {
-                    Ok(s.permissions.clone())
                 } else {
                     Ok(server.options(&s.settings, s.supports_images))
                 }
@@ -597,6 +633,7 @@ impl Instance {
             | "turn.retry"
             | "turn.steer"
             | "thread.settings.update"
+            | "thread.permissions.update"
             | "thread.goal.update"
             | "thread.archive"
             | "thread.delete" => {

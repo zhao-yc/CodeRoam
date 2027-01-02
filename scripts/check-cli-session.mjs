@@ -25,6 +25,7 @@ let calls = 0, scenario = '', finishHeld;
 // 将每种写操作限定在本次新建的合成会话里，两种启动方式复用相同的断言。
 async function checkFeatures(projectId,host={}) {
   const call=(method,p={},extra={})=>request(method,p,{...host,...extra});
+  await checkCliPermissions(projectId,call,host);
   const {threadId}=await call('thread.create',{projectId,title:'独立操作测试'});
   const run=(method,p={},extra={})=>call(method,{threadId,...p},extra);
   const wait=(match,label)=>event(s=>s.threadId===threadId&&match(s),label);
@@ -115,6 +116,61 @@ async function checkFeatures(projectId,host={}) {
   else assert.equal(receipt.archived,true);
   assert.ok(!(await call('threads.list')).threads.some(t=>t.id===threadId));
   console.log('通过：合成聊天'+(host.hostId?'删除':'归档'));
+}
+
+// 真实 CLI 仅连接合成模型。完全访问只在无任务的临时会话中切换并回读，发送前恢复受限档位。
+async function checkCliPermissions(projectId,call,host) {
+  const project=await call('thread.create.permissions',{projectId});
+  assert.equal((await call('projects.list')).supportsPermissionSettings,true);
+  for(const mode of ['default','auto-review','full-access']) assert.ok(project.options.some(o=>o.id===mode&&o.enabled),mode);
+  const {threadId}=await call('thread.create',{projectId,title:'权限切换测试'});
+  const run=(method,p={},extra={})=>call(method,{threadId,...p},extra);
+  const watch=async()=>(await run('thread.watch')).snapshot;
+  const read=()=>run('thread.permissions.read');
+  const change=(mode,expectedRevision,confirmedFullAccess=false)=>run('thread.permissions.update',{mode,expectedRevision,confirmedFullAccess});
+  assert.equal((await watch()).supportsPermissionSettings,true);
+  const initial=await read();
+  assert.equal(initial.mode,'read-only');
+  await assert.rejects(change('full-access',initial.revision),/BAD_PERMISSIONS|PERMISSION_CONFIRMATION_REQUIRED/);
+  await assert.rejects(change('default','0'.repeat(64)),/PERMISSIONS_CHANGED/);
+  const full=await change('full-access',initial.revision,true);
+  assert.equal(full.ok,true);
+  assert.equal((await read()).mode,'full-access');
+  await assert.rejects(run('turn.send',{text:'未确认不可发送'},{firstMessageGuard:{permissionRevision:full.revision,confirmedFullAccess:false}}),/PERMISSION_CONFIRMATION_REQUIRED/);
+  const normal=await change('default',full.revision);
+  assert.equal((await read()).mode,'default');
+  const guard={firstMessageGuard:{permissionRevision:normal.revision,confirmedFullAccess:false}};
+  await run('turn.send',{text:'受限首条消息'},guard);
+  const wait=(match,label)=>event(s=>s.threadId===threadId&&match(s),label);
+  await wait(s=>!s.activeTurnId&&s.messages.some(m=>m.role==='assistant'),'受限首条消息完成');
+  // 等待执行进程释放锁，重新打开权限菜单仍须能选择并在下一次写入时核对。
+  await delay(950);
+  const reopened=await read();
+  assert.equal(reopened.mode,'default','重新取得写入权后仍应保留会话权限');
+  const choices={permissionMode:'auto-review',permissionRevision:reopened.revision,confirmedFullAccess:false};
+  await assert.rejects(run('turn.send',{text:'过期选择',choices:{...choices,permissionRevision:'0'.repeat(64)}}),/PERMISSIONS_CHANGED/);
+  await delay(950);
+  finishHeld=undefined;
+  scenario='hold';
+  await run('turn.send',{text:'随消息切换',choices});
+  await wait(s=>s.activeTurnId&&s.permissionSettings?.mode==='auto-review','随消息切换自动审批');
+  const auto=await read();
+  assert.equal(auto.mode,'auto-review');
+  const queued=await run('turn.send',{text:'权限变化后暂停',queueAction:'enqueue'});
+  const active=await change('default',auto.revision);
+  assert.equal(active.mode,'default');
+  assert.notEqual(active.reviewerDeferred,true);
+  assert.equal((await read()).mode,'default');
+  for(let n=0;n<100&&!finishHeld;n++)await delay(30);
+  assert.ok(finishHeld);
+  finishHeld();finishHeld=undefined;
+  // 完成和队列暂停可合并在同一帧，不能把同一帧消费两次。
+  await wait(s=>!s.activeTurnId&&s.messages.some(m=>m.text==='随消息切换')&&
+    s.queuedMessages?.some(q=>q.id===queued.queueId&&q.state==='paused'),'权限变化暂停旧队列');
+  await run('turn.send',{queueAction:'cancel',queueId:queued.queueId});
+  await run('thread.unwatch');
+  await assert.rejects(read(),/THREAD_NOT_FOUND/);
+  console.log('通过：'+(host.hostId?'多实例':'普通启动')+'，项目权限、完全访问确认、旧版本拦截、首条发送、随消息切换和运行中审批同步');
 }
 
 // 三张不同的合成色块。检查模型实际收到的最后一条用户输入，避免只看手机回显而漏掉丢图。

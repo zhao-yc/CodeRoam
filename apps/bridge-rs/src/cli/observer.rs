@@ -206,6 +206,7 @@ impl Server {
         } else if !fresh.read_only() {
             fresh.settings = old.settings.clone();
             fresh.permissions = old.permissions.clone();
+            fresh.full_access_devices = old.full_access_devices.clone();
             fresh.supports_images = old.supports_images;
             fresh.unread = old.unread;
             fresh.goal = old.goal.clone();

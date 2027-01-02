@@ -45,7 +45,10 @@ function sender(mode = 'desktopIpc', permission = 'auto-review') {
   const ref = value => ({ value });
   let answer = false, modal;
   const c = vm.createContext({ ...f, canSend: ref(true), draft: ref(draft), newConversationMode: ref(mode),
-    rememberedPermission: { get value() { return f.readPermissionPreference('pair', 'pc') || 'default'; } },
+    cliPermissionsAvailable: ref(false),
+    rememberedPermission: { get value() { return mode === 'cliDirect' ? 'default' : f.readPermissionPreference('pair', 'pc') || 'default'; } },
+    sendDirectNewConversation: async target => { submissions.push({ mode, choices:{ ...target.choices } }); return 'example'; },
+    deliverDirectConversation() {},
     connection: { configurationRevision: 1 }, supportsDirectChoices: ref(true), supportsSubmissionTasks: () => true, findOtherNewDraft: () => null,
     props: { expanded: true }, alive: true, projectReady: ref(true), settings: ref(null), busy: ref(false), pendingNewAction: ref(''), error: ref(''), progress: ref(''),
     closeMenus() {}, emit() {}, submitNewConversationTask: async (target, selectedMode) => { submissions.push({ mode: selectedMode, choices: { ...target.choices } }); target.choices = {}; },
@@ -54,6 +57,19 @@ function sender(mode = 'desktopIpc', permission = 'auto-review') {
   vm.runInContext(stripTypeScriptTypes(send, { mode: 'transform' }) + '\nglobalThis.send = send;', c);
   return { ...f, c, draft, submissions, answer(value) { answer = value; }, defer() { modal = {}; return modal; } };
 }
+
+test('CLI 不继承桌面完全访问偏好，旧服务不可丢弃手机已选权限', async () => {
+  const f = sender('cliDirect', 'full-access');
+  await f.c.send();
+  assert.deepEqual(f.submissions, [{mode:'cliDirect', choices:{}}]);
+  f.draft.choices = {permissionMode:'auto-review'};
+  await f.c.send();
+  assert.match(f.c.error.value, /当前连接无法切换权限/);
+  assert.equal(f.submissions.length, 1);
+  f.c.cliPermissionsAvailable.value = true;
+  await f.c.send();
+  assert.equal(f.submissions[1].choices.permissionMode, 'auto-review');
+});
 
 for (const mode of ['desktopIpc', 'nativeDraft']) {
   test('普通启动与多实例新建链路沿用同一电脑偏好，清稿后继续沿用并尊重草稿选择 ' + mode, async () => {

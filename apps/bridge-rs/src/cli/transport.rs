@@ -254,6 +254,18 @@ impl Server {
         Ok(())
     }
 
+    /// 只接收目标会话的执行管道。权限通知可能晚于空回执，等待期间仍须处理原管道的审批。
+    pub(super) async fn consume_writer_frame(&mut self, id: &str, deadline: Instant) -> Result<()> {
+        let frame = timeout_at(deadline, self.pipe(Some(id))?.frames.recv())
+            .await
+            .map_err(|_| UNKNOWN)?;
+        let Some(frame) = frame else {
+            self.disconnected(Some(id)).await;
+            return Err(LOST);
+        };
+        self.consume(Some(id), &frame).await
+    }
+
     async fn next_frame(&mut self, source: Option<&str>, deadline: Instant) -> Result<Value> {
         match timeout_at(deadline, self.pipe(source)?.frames.recv()).await {
             Ok(Some(f)) => Ok(f),

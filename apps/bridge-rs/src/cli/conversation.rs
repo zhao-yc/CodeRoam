@@ -9,6 +9,8 @@ pub(super) struct Conversation {
     pub observer: Option<observer::Observer>,
     pub busy: Option<PendingWork>,
     pub permissions: Value,
+    // 完全访问确认仅对本会话中主动确认的手机有效，不能由另一台手机继承。
+    pub full_access_devices: HashSet<String>,
     pub settings: Value,
     pub supports_images: bool,
     pub needs_guard: bool,
@@ -29,15 +31,15 @@ pub(super) struct Approval {
     pub sent: bool,
 }
 
-fn permissions(r: &Value) -> Value {
+pub(super) fn permissions(r: &Value) -> Value {
     let profile = &r["activePermissionProfile"]["id"];
-    let sandbox = &r["sandbox"];
+    let sandbox = r.get("sandboxPolicy").unwrap_or(&r["sandbox"]);
     let reviewer = &r["approvalsReviewer"];
     let revision = format!(
         "{:x}",
         Sha256::digest(json!([profile, sandbox, r["approvalPolicy"], reviewer]).to_string())
     );
-    // 只识别已知的受限组合，既不覆盖 CLI 审查人，也不把未知权限降格为默认值。
+    // 同时核对实际沙箱与档案，避免把自定义权限显示为可直接发送的内置档位。
     let mut mode = "custom";
     let auto = reviewer == "auto_review" || reviewer == "guardian_subagent";
     if r["approvalPolicy"] == "on-request"
@@ -50,6 +52,13 @@ fn permissions(r: &Value) -> Value {
         if sandbox["type"] == "workspaceWrite" && (profile.is_null() || profile == ":workspace") {
             mode = if auto { "auto-review" } else { "default" };
         }
+    }
+    if r["approvalPolicy"] == "never"
+        && reviewer == "user"
+        && sandbox["type"] == "dangerFullAccess"
+        && (profile.is_null() || profile == ":danger-full-access")
+    {
+        mode = "full-access";
     }
     json!({"mode":mode,"revision":revision})
 }
@@ -116,6 +125,7 @@ impl Conversation {
             observer: None,
             busy: None,
             permissions: permissions(r),
+            full_access_devices: HashSet::new(),
             settings: settings(r),
             supports_images: true,
             needs_guard: false,
@@ -176,6 +186,7 @@ impl Conversation {
         );
         self.features(&mut v);
         self.execution(&mut v);
+        v["supportsPermissionSettings"] = json!(true);
         v["permissionSettings"] = self.permissions.clone();
         v["executionSettings"] = self.settings.clone();
         v["supportsAttachments"] = json!(true);

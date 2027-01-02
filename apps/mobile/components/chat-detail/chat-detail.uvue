@@ -172,11 +172,11 @@
         @syncinput="syncComposerText" @submit="applyComposerEnter" @acceptprediction="acceptPrediction(false)" @primary="primaryAction" @add="openComposerMenu('add')" @settings="openComposerMenu('settings')" @toggleplan="togglePlan"
         @retryfile="retryFile" @interact="dismissGoal" @layout="updateComposerGeometry"
         @removeimage="removeImage" @previewimage="previewImage" @removefile="removeFile" @removeplugin="removePlugin" @removemention="removeThreadMention">
-        <template #permissions><permissions-control :pane-left="props.paneLeft" :pane-width="props.paneWidth" :thread-id="pageThreadId" :defer-changes="!settingsRunning" :selected-mode="settingsRunning ? '' : messageChoices.permissionMode ?? ''" :active="pageVisible" :disabled="!canBeginLiveAction || settingsBusy || (subscriptionReady && !readOnly && connection.snapshot?.supportsPermissionSettings != true)" :prepare="ensureLiveConversation" @select="selectDraftPermission" @busy="onPermissionBusy" @visibility="onPermissionVisibility" @applied="onPermissionApplied" /></template>
+        <template #permissions><permissions-control :cli="cliConnection" :pane-left="props.paneLeft" :pane-width="props.paneWidth" :thread-id="pageThreadId" :defer-changes="!settingsRunning" :selected-mode="settingsRunning ? '' : messageChoices.permissionMode ?? ''" :active="pageVisible" :disabled="!canBeginLiveAction || settingsBusy || (subscriptionReady && !readOnly && connection.snapshot?.supportsPermissionSettings != true)" :prepare="ensureLiveConversation" @select="selectDraftPermission" @busy="onPermissionBusy" @visibility="onPermissionVisibility" @applied="onPermissionApplied" /></template>
         <template #feedback>
           <text v-if="activating" class="composer-caption">正在连接聊天…</text>
           <text v-if="imageBusy" class="image-processing">正在处理附件…</text>
-          <text v-if="composerExpanded && cliConnection" class="composer-caption">CLI 沿用本机审批和沙箱设置。</text>
+          <text v-if="composerExpanded && cliConnection && !readOnly && connection.snapshot?.supportsPermissionSettings != true" class="composer-caption">当前连接沿用电脑权限，更新连接服务后可切换。</text>
           <text v-else-if="composerExpanded && executionSettingsUnavailable" class="composer-caption">更新电脑连接服务后可选择模型和计划模式</text>
           <text v-if="composerExpanded && pendingSetting.length > 0 && composerMenu.length == 0" class="composer-caption">{{ pendingSetting }}</text>
           <text v-if="composerExpanded && settingsError.length > 0 && composerMenu.length == 0" class="composer-caption">{{ settingsError }}</text>

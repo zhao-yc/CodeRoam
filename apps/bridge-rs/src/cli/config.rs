@@ -182,6 +182,6 @@ pub(super) fn projects(home: &Path, roots: Option<&[PathBuf]>) -> Result<Value> 
         }
     }
     Ok(
-        json!({"projects":projects,"selectedProjectId":selected,"supportsThreadCreation":true,"newConversationMode":"cliDirect","connectionBackend":"cli","supportsDirectMessageChoices":true,"supportsNewChatMentions":true,"supportsAttachments":true}),
+        json!({"projects":projects,"selectedProjectId":selected,"supportsThreadCreation":true,"newConversationMode":"cliDirect","connectionBackend":"cli","supportsDirectMessageChoices":true,"supportsPermissionSettings":true,"supportsNewChatMentions":true,"supportsAttachments":true}),
     )
 }

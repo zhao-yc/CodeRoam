@@ -29,6 +29,27 @@ function fixture({ initialProps = {}, mode = 'default', request: read } = {}){
  return{...ctx.subject,props,connection,calls,events,data,storage,sync,unmount:()=>unmounts.forEach(fn=>fn()),answer:v=>{answer=v},defer:()=>{confirm={};return confirm}};
 }
 
+test('CLI 新建即使已默认为完全访问也要独立确认，不污染桌面偏好', async () => {
+ const f=fixture({initialProps:{cli:true,threadId:'',projectId:'project'},mode:'full-access'});
+ await settle();
+ await f.choose('full-access');
+ assert.deepEqual(f.events,[]);
+ f.answer({confirm:true});
+ await f.choose('full-access');
+ assert.deepEqual(f.events,[['select','full-access',true,'a'.repeat(64)]]);
+ assert.equal(f.storage.size,0);
+ assert.deepEqual(f.calls.map(c=>c.method),['thread.create.permissions']);
+});
+
+test('CLI 空闲聊天重新选择同一权限也会携带最新版本，发送前不写入', async () => {
+ const f=fixture({initialProps:{cli:true,deferChanges:true,selectedMode:'auto-review'}});
+ await f.load();
+ await f.choose('auto-review');
+ assert.deepEqual(f.events,[['select','auto-review',false,'a'.repeat(64)]]);
+ assert.deepEqual(f.calls.map(c=>c.method),['thread.permissions.read']);
+ assert.equal(f.storage.size,0);
+});
+
 test('实际权限菜单记住最近档位，重复点选也记住，取消完全访问保留原偏好', async () => {
  const f = fixture();await f.load();
  await f.choose('default');assert.deepEqual([...f.storage.values()], ['default']);

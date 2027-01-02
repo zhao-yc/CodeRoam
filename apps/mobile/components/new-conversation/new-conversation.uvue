@@ -9,7 +9,7 @@
       <view v-if="props.expanded && (operationBusy || editorError.length > 0 || connection.error.length > 0)" class="editor-feedback"><text v-if="operationBusy" class="editor-note">{{ busy ? progress : '正在同步电脑草稿…' }}</text><text v-else class="editor-error">{{ editorError.length > 0 ? editorError : connection.error }}</text></view>
       <view v-if="props.expanded && (!operationBusy && editorError.length > 0 && !outcomeUnknown && !projectsLoading || reloading)" class="retry-button inline-progress-button"><action-progress :busy="reloading" /><text class="inline-progress-caption" style="font-size: 13px; color: #4546bd;">重新读取</text><button class="inline-progress-hitbox" :disabled="reloading" :aria-label="reloading ? '正在重新读取' : '重新读取'" @click="runDraftRead"></button></view>
       <text v-if="props.expanded && existingDraft?.hasDesktopText == true" class="editor-note">电脑草稿已有内容，请先在电脑处理；手机输入会保留。</text>
-      <text v-if="props.expanded && projectReady && cliConnection" class="editor-note">CLI 沿用本机审批和沙箱设置。</text>
+      <text v-if="props.expanded && projectReady && cliConnection && !cliPermissionsAvailable" class="editor-note">当前连接沿用电脑权限，更新连接服务后可切换。</text>
       <text v-if="props.expanded && projectReady && !settingsLoading && settings != null && draft.input.images.length > 0 && !modelSupportsImages" class="editor-note">图片已保留，请选择支持图片的模型后发送。</text>
       <text v-if="props.expanded && newConversationMode == 'nativeDraft' && draft.plugins.length > 0" class="editor-note">原生草稿暂不支持插件，请先移除插件后发送；已选插件会保留。</text>
       <text v-if="props.expanded && (newConversationMode == 'desktopIpc' || newConversationMode == 'cliDirect') && !mentionsAvailable && draft.threadMentions.length > 0" class="editor-note">当前电脑连接方式暂不支持引用聊天，请先移除引用后发送。</text>
@@ -27,7 +27,7 @@
         @syncinput="syncComposerText" @submit="send" @primary="send" @add="openOptions('add')" @settings="openOptions('settings')" @toggleplan="composerAction('plan')"
         @expand="expandEditor" @layout="showDraftInput"
         @removeimage="removeImage" @previewimage="previewImage" @removefile="removeFile" @removeplugin="removePlugin" @removemention="removeThreadMention">
-        <template #permissions><permissions-control v-if="!cliConnection" :pane-left="props.paneLeft" :pane-width="props.paneWidth" :active="props.expanded && projectReady" :project-id="projectId" :selected-mode="draft.choices.permissionMode ?? rememberedPermission" :disabled="operationBusy" @select="selectPermission" /></template>
+        <template #permissions><permissions-control v-if="!cliConnection || cliPermissionsAvailable" :cli="cliConnection" :pane-left="props.paneLeft" :pane-width="props.paneWidth" :active="props.expanded && projectReady" :project-id="projectId" :selected-mode="draft.choices.permissionMode ?? (cliConnection ? '' : rememberedPermission)" :disabled="operationBusy" @select="selectPermission" /></template>
       </message-composer>
     </view>
     <view v-if="keyboardInset == 0" class="bottom-safe-area"></view>
@@ -81,6 +81,7 @@ const newConversationMode = ref('')
 const supportsDirectMentions = ref(false)
 const supportsDirectChoices = ref(false)
 const cliConnection = ref(false)
+const cliPermissionsAvailable = ref(false)
 const cliFilesAvailable = ref(false)
 const pendingNewAction = ref('')
 const reloading = ref(false)
@@ -263,6 +264,7 @@ async function loadProjects() {
     // 旧版能力只可恢复原生草稿。直连创建必须由电脑明确声明。
     const advertisedMode = result.getString('newConversationMode')
     cliConnection.value = result.getString('connectionBackend') == 'cli'
+    cliPermissionsAvailable.value = cliConnection.value && result.getBoolean('supportsPermissionSettings') == true
     cliFilesAvailable.value = cliConnection.value && result.getBoolean('supportsAttachments') == true
     let mode = ''
     if (advertisedMode == 'cliDirect' && cliConnection.value && generation.length > 0) mode = 'cliDirect'
@@ -442,6 +444,7 @@ async function send() {
   // 旧连接不能静默拆成设置调用，先保留手机输入并要求更新。
   const choices = target.choices
   const permissionMode = choices.permissionMode ?? rememberedPermission.value
+  if (mode == 'cliDirect' && choices.permissionMode != null && !cliPermissionsAvailable.value) { error.value = '当前连接无法切换权限，选择和输入已保留'; return }
   const selectedChoices = choices != null && (choices.model != null || choices.effort != null || choices.serviceTier != null || choices.mode != null || choices.permissionMode != null && choices.permissionMode != 'desktop-default')
   const taskReady =
     // #ifdef WEB

@@ -34,6 +34,7 @@ impl Conversation {
     }
 
     pub fn update_settings(&mut self, r: &Value) {
+        self.sync_permissions(r);
         if r["model"].is_string() {
             self.settings = json!({"model":r["model"],"effort":r["effort"].as_str().unwrap_or(""),
                "serviceTier":r["serviceTier"].as_str().unwrap_or(""),"mode":r["collaborationMode"]["mode"].as_str().unwrap_or("default")});
@@ -50,25 +51,47 @@ impl Conversation {
     }
 
     fn guard(&self, r: &RelayRequest) -> Result<()> {
-        if !matches!(
-            self.permissions["mode"].as_str(),
-            Some("default" | "auto-review" | "read-only")
-        ) {
-            return Err(error(
-                "PERMISSIONS_UNAVAILABLE",
-                "无法核实受限权限，已保留输入",
-            ));
-        }
         if self.needs_guard || r.first_message_guard.is_some() {
             let guard = r.first_message_guard.as_ref().ok_or(BAD)?;
             if !only(guard, &["permissionRevision", "confirmedFullAccess"])
                 || !guard["confirmedFullAccess"].is_boolean()
+                || r.params["choices"].get("permissionMode").is_some()
                 || guard["permissionRevision"] != self.permissions["revision"]
             {
                 return Err(error("PERMISSIONS_CHANGED", "电脑权限已变化，请重新确认"));
             }
+            if self.permissions["mode"] == "full-access" && guard["confirmedFullAccess"] != true {
+                return Err(permissions::CONFIRM);
+            }
         }
-        Ok(())
+        // 撤回和取消不执行任务。允许用户取回因权限变更暂停的输入。
+        if r.method == "turn.send"
+            && matches!(r.params["queueAction"].as_str(), Some("edit" | "cancel"))
+        {
+            return Ok(());
+        }
+        let choices = &r.params["choices"];
+        if r.method == "turn.send" && choices.get("permissionMode").is_some() {
+            return self.check_selection(
+                &choices["permissionMode"],
+                &choices["permissionRevision"],
+                &choices["confirmedFullAccess"],
+            );
+        }
+        match self.permissions["mode"].as_str() {
+            Some("default" | "auto-review" | "read-only") => Ok(()),
+            Some("full-access")
+                if r.first_message_guard.is_some()
+                    || self.full_access_devices.contains(&r.device_id) =>
+            {
+                Ok(())
+            }
+            Some("full-access") => Err(permissions::CONFIRM),
+            _ => Err(error(
+                "PERMISSIONS_UNAVAILABLE",
+                "无法核实电脑权限，请重新选择，输入已保留",
+            )),
+        }
     }
 }
 
@@ -204,7 +227,26 @@ impl Server {
 
     fn input(&self, id: &str, p: &Value, key: &str) -> Result<Value> {
         let mut params = json!({"threadId":id,"clientUserMessageId":key});
-        let images = if let Some(c) = p.get("choices") {
+        let images = if let Some(c) = p
+            .get("choices")
+            .filter(|v| v.get("permissionMode").is_some())
+        {
+            // 权限单独校验并在实际发送时重查，普通设置接口仍拒绝权限字段。
+            let mut other = c.clone();
+            let fields = other.as_object_mut().ok_or(BAD)?;
+            for field in [
+                "permissionMode",
+                "permissionRevision",
+                "confirmedFullAccess",
+            ] {
+                fields.remove(field);
+            }
+            if fields.is_empty() {
+                self.sessions[id].supports_images
+            } else {
+                self.choices(id, &other, &mut params)?
+            }
+        } else if let Some(c) = p.get("choices") {
             self.choices(id, c, &mut params)?
         } else {
             self.sessions[id].supports_images
@@ -372,7 +414,11 @@ impl Server {
             return Ok(json!({"ok":true,"queued":true,"queueId":key,"commandId":key}));
         }
         s.attach(&r.device_id, p, &mut params)?;
-        let reply = self.call("turn/start", params).await?;
+        let confirm_current =
+            r.first_message_guard.is_some() && s.permissions["mode"] == "full-access";
+        let reply = self
+            .start_with_permissions(id, params, &p["choices"], &r.device_id, confirm_current)
+            .await?;
         self.sessions
             .get_mut(id)
             .ok_or(UNKNOWN)?
@@ -412,7 +458,16 @@ impl Server {
                     let device = item.device.clone();
                     match self.references(&id, &original, &mut params).await {
                         Ok(_) => match self.sessions[&id].attach(&device, &original, &mut params) {
-                            Ok(()) => self.call("turn/start", params).await,
+                            Ok(()) => {
+                                self.start_with_permissions(
+                                    &id,
+                                    params,
+                                    &original["choices"],
+                                    &device,
+                                    false,
+                                )
+                                .await
+                            }
                             Err(e) => Err(e),
                         },
                         Err(e) => Err(e),

@@ -7,6 +7,7 @@ mod features;
 mod images;
 mod list_activity;
 mod observer;
+mod permissions;
 mod plugins;
 mod questions;
 mod routes;
@@ -128,7 +129,7 @@ impl Instance {
                             Some(Input::Disconnected)=>{
                                 self.viewers.clear();
                                 self.list_activity = Default::default();
-                                server.sessions.retain(|_,s|{s.devices.clear();s.observer.is_none()});
+                                server.sessions.retain(|_,s|{s.devices.clear();s.full_access_devices.clear();s.observer.is_none()});
                             },
                             Some(Input::Request(r,work))=>{
                                 if rx.is_closed(){server.close().await;return;}
