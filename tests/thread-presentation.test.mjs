@@ -8,7 +8,7 @@ import {stripTypeScriptTypes} from 'node:module';
 function subject(){
   const bridge=fs.readFileSync('apps/mobile/services/bridge.uts','utf8');
   const states=bridge.slice(bridge.indexOf('export function taskState'),bridge.indexOf('type TextAppend'));
-  const source=fs.readFileSync('apps/mobile/services/thread-presentation.uts','utf8').replace(/^import .*\r?\n/gm,'');
+  const source=['conversation-opening','thread-presentation'].map(name=>fs.readFileSync('apps/mobile/services/'+name+'.uts','utf8')).join('\n').replace(/^import .*\r?\n/gm,'');
   const context=vm.createContext({});
   vm.runInContext(stripTypeScriptTypes((states+'\n'+source).replace(/\bexport /g,''),{mode:'transform'})+';globalThis.api={groupThreads,limitThreadGroups,normalizeListPreferences,rememberRecentThread};',context);
   return context.api;
@@ -26,6 +26,14 @@ test('按完整路径和电脑归属分组，组内倒序，同名项目不会�
   const groups=subject().groupThreads(rows,'project',false,[],0);
   assert.equal(groups.length,3);assert.deepEqual(plain(groups[0].threads.map(t=>t.id)),['new','old']);assert.ok(groups.every(g=>g.title.includes('app')));
   assert.equal(rows[0].id,'old');
+});
+test('独立聊天按实例合并且不展示随机目录，同名普通文件夹仍是独立项目',()=>{
+  const label='chat-11111111-2222-4333-8444-555555555555';
+  const path='/example/Documents/Codex/'+label;
+  const rows=[row('a',path,3),row('b',path.slice(0,-1)+'6',4),row('c',path,2,{hostId:'other',hostLabel:'第二台'}),row('d','/example/'+label,1)];
+  const groups=subject().groupThreads(rows,'project',false,[],0);
+  assert.deepEqual(plain(groups.map(g=>[g.title,g.threads.length])),[['不使用项目 · 合成电脑',2],['不使用项目 · 第二台',1],[label,1]]);
+  assert.equal(rows[0].cwd,path);
 });
 test('优先级按待处理、执行中、未读和其他排列，离线运行不冒充在线任务',()=>{
   const rows=[row('offline','',99,{online:false,status:'active'}),row('idle','',9,{status:'idle'}),row('running','',1,{status:'active'}),row('question','',2,{unansweredQuestionCount:1}),row('unread','',8,{status:'idle',hasUnreadTurn:true}),row('approval','',3,{approvalCount:1})];

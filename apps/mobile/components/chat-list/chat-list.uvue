@@ -92,6 +92,7 @@ import ConnectionEditor from '../../components/connection-editor/connection-edit
 import HomeMenu from '../../components/home-menu/home-menu.uvue'
 import SubmissionTaskList from '../../components/submission-task-list/submission-task-list.uvue'
 import { groupThreads, limitThreadGroups, normalizeListPreferences, rememberRecentThread, ThreadGroup, ListPreferences, RecentThread } from '../../services/thread-presentation.uts'
+import { conversationProjectName } from '../../services/conversation-opening.uts'
 
 const liquidGlass = useLiquidGlass()
 // 列表模板通过本地方法读取删除任务。
@@ -438,10 +439,7 @@ watch(search, () => { revealAllThreadRows(); resetThreadScroll() })
 
 // 列表仅展示末级项目名，完整路径仍可搜索并在详情中查看。
 function projectName(cwd: string): string {
-  let normalized = cwd.split('\\').join('/')
-  while (normalized.endsWith('/') && normalized.length > 1) normalized = normalized.slice(0, -1)
-  const parts = normalized.split('/')
-  return parts[parts.length - 1].length > 0 ? parts[parts.length - 1] : normalized
+  return conversationProjectName('未指定项目', cwd)
 }
 function handleBack(): boolean {
   const handle = (): boolean => { if (menuMounted.value) { closeMenu(); return true }; if (editingComputerId.value.length > 0) { if (!connectionEditorBusy.value) closeComputerMenu(); return true }; if (searchVisible.value) { closeSearch(); return true }; return false }

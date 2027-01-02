@@ -13,11 +13,17 @@ export function conversationDisplayTitle(listTitle: string, snapshotTitle: strin
   return openingTitle
 }
 
+// 仅识别连接服务生成的完整目录格式，用于显示和分组。权限和首发仍核对真实路径。
+export function isIndependentChatPath(normalized: string): boolean {
+  return /\/Documents\/Codex\/chat-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(normalized)
+}
+
 // 快照尚未提供项目路径时沿用列表项目名，路径分隔符和末尾斜杠与列表保持一致。
 export function conversationProjectName(listProjectName: string, snapshotCwd: string): string {
   if (snapshotCwd.trim().length > 0) {
     let normalized = snapshotCwd.split('\\').join('/')
     while (normalized.endsWith('/') && normalized.length > 1) normalized = normalized.slice(0, -1)
+    if (isIndependentChatPath(normalized)) return '不使用项目'
     const parts = normalized.split('/')
     return parts[parts.length - 1].length > 0 ? parts[parts.length - 1] : normalized
   }

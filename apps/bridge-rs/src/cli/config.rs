@@ -2,6 +2,58 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{env, fs, io::Read};
 
+// 手机只传保留编号。它既不是未选项目的空值，也不能作为真实项目编号交给 CLI。
+pub(super) const PROJECTLESS: &str = "coderoam:projectless";
+const NO_DIRECTORY: ReplyError = error(
+    "PROJECTLESS_DIRECTORY_UNAVAILABLE",
+    "无法使用独立聊天目录，请检查电脑的文档目录及写入权限",
+);
+
+/// 只读设置时不建目录。实际创建时逐层核对目录，禁止链接把新聊天引到其他项目。
+pub(super) fn projectless_root(create: bool) -> Result<PathBuf> {
+    let mut dir = env::home_dir()
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or(NO_DIRECTORY)?;
+    for name in ["Documents", "Codex"] {
+        let child = dir.join(name);
+        if create {
+            match fs::create_dir(&child) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(_) => return Err(NO_DIRECTORY),
+            }
+        }
+        match child.symlink_metadata() {
+            Ok(m)
+                if m.is_dir()
+                    && child
+                        .canonicalize()
+                        .is_ok_and(|p| p.parent().is_some_and(|parent| same(parent, &dir))) =>
+            {
+                ()
+            }
+            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(NO_DIRECTORY),
+        }
+        dir = child;
+    }
+    Ok(dir)
+}
+
+/// 每次发送新聊天独占一个目录，原命令重试由操作账本去重，不按标题或手机路径复用。
+pub(super) fn new_projectless_directory(id: Uuid) -> Result<String> {
+    let root = projectless_root(true)?;
+    let dir = root.join(format!("chat-{id}"));
+    fs::create_dir(&dir).map_err(|_| NO_DIRECTORY)?;
+    if !dir
+        .canonicalize()
+        .is_ok_and(|p| p.parent().is_some_and(|parent| same(parent, &root)))
+    {
+        return Err(NO_DIRECTORY);
+    }
+    dir.into_os_string().into_string().map_err(|_| NO_DIRECTORY)
+}
+
 fn invalid() -> io::Error {
     io::Error::other("请核对本机 CLI、用户目录及允许的项目目录")
 }
@@ -176,7 +228,7 @@ pub(super) fn projects(home: &Path, roots: Option<&[PathBuf]>) -> Result<Value> 
                 continue;
             };
             let p = Path::new(path);
-            if p.is_absolute() && p.is_dir() {
+            if id != PROJECTLESS && p.is_absolute() && p.is_dir() {
                 projects.push(json!({"id":id,"cwd":path,"label":record["name"].as_str().or_else(||p.file_name()?.to_str()).unwrap_or("项目")}));
             }
         }

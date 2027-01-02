@@ -127,7 +127,7 @@ impl Instance {
                     continue;
                 };
                 let path = Path::new(root);
-                if !path.is_absolute() || !path.is_dir() {
+                if id == config::PROJECTLESS || !path.is_absolute() || !path.is_dir() {
                     continue;
                 }
                 let projects = result["projects"].as_array_mut().ok_or(BAD)?;
@@ -146,11 +146,21 @@ impl Instance {
         if result["selectedProjectId"] == "" && result["projects"][0]["id"].is_string() {
             result["selectedProjectId"] = result["projects"][0]["id"].clone();
         }
+        // 保留已有项目默认值。显式配置 cliWorkspaces 的实例已在上方返回，不能越过目录白名单。
+        // 独立提供能力，旧手机不认识独立目录回执，不能把父目录当成普通项目。
+        if let Ok(root) = config::projectless_root(false) {
+            result["projectless"] = json!({"id":config::PROJECTLESS,"cwd":root});
+        }
         Ok(result)
     }
 
     async fn project(&mut self, server: &mut Server, p: &Value) -> Result<String> {
         let id = identifier(&p["projectId"]).ok_or(BAD)?;
+        if id == config::PROJECTLESS && self.roots.is_none() {
+            return Ok(config::projectless_root(false)?
+                .to_string_lossy()
+                .into_owned());
+        }
         let list = self.project_list(server).await?;
         list["projects"]
             .as_array()
@@ -336,15 +346,25 @@ impl Instance {
         if server.sessions.len() >= 32 {
             return Err(BUSY);
         }
-        let cwd = self.project(server, p).await?;
+        let directory_id =
+            (p["projectId"] == config::PROJECTLESS && self.roots.is_none()).then(Uuid::new_v4);
+        let cwd = if let Some(uuid) = directory_id {
+            config::new_projectless_directory(uuid)?
+        } else {
+            self.project(server, p).await?
+        };
         let mut writer = server.begin_writer().await?;
         let r = writer.call("thread/start", json!({"cwd":cwd})).await?;
         let id = thread_id(&r["thread"]["id"]).map_err(|_| UNKNOWN)?;
-        let result = json!({"threadId":id});
+        let mut result = json!({"threadId":id});
+        if let Some(uuid) = directory_id {
+            result["directoryId"] = json!(uuid);
+        }
         self.journal
             .checkpoint(permit, result.clone())
             .map_err(|_| UNKNOWN)?;
         if server.sessions.contains_key(id)
+            || directory_id.is_some() && !r["thread"]["projectId"].is_null()
             || !r["thread"]["cwd"]
                 .as_str()
                 .is_some_and(|s| config::same(Path::new(s), Path::new(&cwd)))
@@ -534,7 +554,7 @@ impl Instance {
                 }
                 s.upload(r)
             }
-            "thread.create.settings" => self.settings(server, p).await,
+            "thread.create.settings" if only(p, &["projectId"]) => self.settings(server, p).await,
             "thread.history"
                 if p.get("executionMessageId").is_some() || p["view"] == "file-report" =>
             {

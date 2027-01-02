@@ -7,7 +7,7 @@ import { SelectedThreadMention, copyThreadMentions } from './thread-mentions.uts
 import { readDraftThreadMentions, saveDraftThreadMentions } from './composer.uts'
 import { NativeDraftState, nativeDraftState, watchNativeDraft, readNativeDraft, assertNativeDraftReady, updateNativeDraft, sendNativeDraft, acknowledgeNativeDraftPromotion } from './native-draft.uts'
 
-export type NewProject = { id: string, label: string, cwd: string }
+export type NewProject = { id: string, label: string, cwd: string, projectless?: boolean }
 export type NewDraftChoices = { model?: string, effort?: string | null, serviceTier?: string, mode?: string, permissionMode?: string, confirmedFullAccess?: boolean }
 export type NewDraftInput = { text: string, images: DraftImage[], files: DraftFile[], attachmentDraftId: string }
 export type NewDraft = { hostId: string, projectId: string, cacheNamespace: string, choices: NewDraftChoices, input: NewDraftInput, plugins: SelectedPlugin[], threadMentions: SelectedThreadMention[], threadMentionRevision: number, threadId: string, pendingAction: string, pendingCommandId: string }

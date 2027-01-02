@@ -29,6 +29,7 @@ import type { ComputerThread } from '../../services/thread-list.uts'
 import { bindWorkspaceNoticeNavigation } from '../../services/task-notifications.uts'
 import type { TaskNotice as TaskNoticeTarget } from '../../services/task-notification-state.uts'
 import { workspaceIsWide, workspaceDetailWidth, workspaceTarget, workspaceTargetKey, WorkspaceTarget } from '../../services/workspace-layout.uts'
+import { conversationProjectName } from '../../services/conversation-opening.uts'
 
 const props = withDefaults(defineProps<{ initialTarget?: WorkspaceTarget | null, active: boolean, windowWidth: number, windowHeight: number, detailRoute?: boolean }>(), { initialTarget: null, detailRoute: false })
 const wide = computed((): boolean => workspaceIsWide(props.windowWidth))
@@ -81,7 +82,7 @@ async function selectConversation(target: WorkspaceTarget, subscribe: boolean): 
 }
 
 async function openThread(thread: ComputerThread) {
-  const project = thread.cwd.split('\\').join('/').split('/').filter((part: string): boolean => part.length > 0).pop() ?? '未指定项目'
+  const project = conversationProjectName('未指定项目', thread.cwd)
   const target = workspaceTarget(thread.hostId, thread.id, thread.title, project, connection.cacheNamespace)
   if (wide.value) { await selectConversation(target, true); return }
   if (!canOpen(target, thread.online)) return

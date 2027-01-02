@@ -3,7 +3,7 @@
     <view v-show="props.expanded" class="new-space" @click="dismissEditor"></view>
     <!-- 多台已授权电脑时才显示切换入口，单台时直接使用当前电脑。 -->
     <view v-if="props.expanded && connection.computers.length > 1" class="destination-row action-frame"><view class="destination-icon"><app-icon :class="currentComputerIcon == 'laptop' ? 'destination-laptop' : ''" :name="currentComputerIcon" :size="currentComputerIcon == 'laptop' ? 22 : 20" tone="muted" /></view><text class="destination-label">{{ computerLabel }}</text><view class="destination-chevron"><app-icon name="chevron-down" :size="16" tone="muted" /></view><button class="action-hitbox" :disabled="busy" aria-label="选择执行电脑" @click="openPicker('computers')"></button></view>
-    <view v-show="props.expanded" class="destination-row action-frame"><view class="destination-icon"><app-icon class="destination-folder" name="folder" :size="20" tone="muted" /></view><text class="destination-label">{{ projectLabel }}</text><view class="destination-chevron"><app-icon name="chevron-down" :size="16" tone="muted" /></view><button class="action-hitbox" :disabled="busy" aria-label="选择执行项目" @click="openPicker('projects')"></button></view>
+    <view v-show="props.expanded" class="destination-row action-frame"><view class="destination-icon"><app-icon class="destination-folder" :name="selectedProject?.projectless == true ? 'edit' : 'folder'" :size="20" tone="muted" /></view><text class="destination-label">{{ projectLabel }}</text><view class="destination-chevron"><app-icon name="chevron-down" :size="16" tone="muted" /></view><button class="action-hitbox" :disabled="busy" aria-label="选择执行项目" @click="openPicker('projects')"></button></view>
     <view class="new-dock">
       <!-- 提示放在面板上方，连接、发送和错误状态均不挤动底部图标。 -->
       <view v-if="props.expanded && (operationBusy || editorError.length > 0 || connection.error.length > 0)" class="editor-feedback"><text v-if="operationBusy" class="editor-note">{{ busy ? progress : '正在同步电脑草稿…' }}</text><text v-else class="editor-error">{{ editorError.length > 0 ? editorError : connection.error }}</text></view>
@@ -36,7 +36,19 @@
         <view class="sheet-heading"><text class="sheet-title">{{ picker == 'computers' ? '选择电脑' : '选择项目' }}</text><view class="sheet-close action-frame"><app-icon name="close" :size="20" /><button class="action-hitbox" aria-label="关闭选择" @click="closeMenus"></button></view></view>
         <scroll-view direction="vertical" class="picker-scroll" :style="{ height: pickerHeight + 'px' }">
           <template v-if="picker == 'computers'"><view v-for="computer in connection.computers" :key="computer.id" class="picker-row action-frame"><app-icon :name="iconForComputer(computer)" :size="20" /><text class="picker-label">{{ computer.label }}</text><text class="picker-caption">{{ computer.online ? '在线' : '离线' }}</text><app-icon v-if="computer.id == connection.hostId" name="check" :size="20" /><button class="action-hitbox" :aria-label="'选择电脑 ' + computer.label" @click="chooseComputer(computer.id)"></button></view><button v-if="!connection.configured || connection.computers.length == 0" class="connect-action" @click="openConnection">连接电脑</button></template>
-          <template v-else><text v-if="projectsLoading" class="picker-note">正在读取项目…</text><text v-else-if="projects.length == 0" class="picker-note">{{ !connection.configured ? '请先连接电脑' : '请在电脑端添加项目，或重新读取' }}</text><view v-for="project in projects" :key="project.id" class="picker-row action-frame"><app-icon name="folder" :size="20" /><view class="project-copy"><text class="picker-label">{{ project.label }}</text><text class="project-path">{{ project.cwd }}</text></view><app-icon v-if="project.id == projectId" name="check" :size="20" /><button class="action-hitbox" :aria-label="'选择项目 ' + project.label" @click="chooseProject(project.id)"></button></view></template>
+          <template v-else>
+            <text v-if="projectsLoading" class="picker-note">正在读取项目…</text>
+            <text v-else-if="projects.length == 0" class="picker-note">{{ !connection.configured ? '请先连接电脑' : '请在电脑端添加项目，或重新读取' }}</text>
+            <view v-for="project in projects" :key="project.id" class="picker-row action-frame">
+              <app-icon :name="project.projectless == true ? 'edit' : 'folder'" :size="20" />
+              <view class="project-copy">
+                <text class="picker-label">{{ project.label }}</text>
+                <text v-if="project.projectless != true" class="project-path">{{ project.cwd }}</text>
+              </view>
+              <app-icon v-if="project.id == projectId" name="check" :size="20" />
+              <button class="action-hitbox" :aria-label="project.projectless == true ? '不使用项目' : '选择项目 ' + project.label" @click="chooseProject(project.id)"></button>
+            </view>
+          </template>
         </scroll-view>
       </view>
       <view v-else class="new-options" :style="{ left: menuLeft + 'px', bottom: menuBottom + 'px' }" @click.stop><composer-options :section="menu" :settings="settings" :models="models" :loading="settingsLoading" :busy="operationBusy" :error="settingsError" :width="menuWidth" :height="menuHeight" :images-enabled="!imageBusy && draft.input.images.length + draft.input.files.length < 3 && modelSupportsImages" :files-enabled="(!cliConnection || cliFilesAvailable) && !imageBusy && draft.input.images.length + draft.input.files.length < 3" :settings-enabled="(!cliConnection || supportsDirectChoices) && projectReady && settings != null && models.length > 0" :plan-disabled="!projectReady" :images-only="cliConnection && !cliFilesAvailable" :note="cliConnection && !cliFilesAvailable ? '每次最多发送 3 张图片' : '附件最多3个，首次发送时上传到所选电脑'" @section="changeSection" @action="composerAction" @select="selectSetting" @dismiss="closeMenus" @retry="loadSettings()" /></view>
@@ -64,7 +76,7 @@ import { NewProject, NewDraft, newDraft, assignUnselectedDraft, findOtherNewDraf
 import { DraftImage, DraftFile } from '../../services/composer.uts'
 import { ExecutionSettings, ModelOption, SettingsResponse, effortLabel, shortModelLabel } from '../../services/execution-settings.uts'
 import { nativeDraftState, watchNativeDraft, closeNativeDraft, resetNativeDraftBinding, checkNativeDraftCommand } from '../../services/native-draft.uts'
-import { directNewConversationState, sendDirectNewConversation, checkDirectNewConversation, acknowledgeDirectNewConversation } from '../../services/direct-new-conversation.uts'
+import { newConversationProjects, directNewConversationState, sendDirectNewConversation, checkDirectNewConversation, acknowledgeDirectNewConversation } from '../../services/direct-new-conversation.uts'
 import { openPromotedConversation } from '../../services/new-conversation.uts'
 import { prepareImage } from '../../services/images.uts'
 import { bindImagePaste } from '../../services/image-paste.uts'
@@ -129,7 +141,8 @@ const mentionsAvailable = computed((): boolean => newConversationMode.value == '
 const currentComputerIcon = computed((): string => computerIcon(connection.computers.find((computer: Computer): boolean => computer.id == connection.hostId) ?? null))
 function iconForComputer(computer: Computer): string { return computerIcon(computer) }
 const computerLabel = computed((): string => connection.computers.find((computer: Computer): boolean => computer.id == connection.hostId)?.label ?? '选择电脑')
-const projectLabel = computed((): string => projectsLoading.value ? '正在读取项目…' : projects.value.find((project: NewProject): boolean => project.id == projectId.value)?.label ?? '选择项目')
+const selectedProject = computed((): NewProject | null => projects.value.find((project: NewProject): boolean => project.id == projectId.value) ?? null)
+const projectLabel = computed((): string => projectsLoading.value ? '正在读取项目…' : selectedProject.value?.label ?? '选择项目')
 const modelSupportsImages = computed((): boolean => models.value.find((model: ModelOption): boolean => model.id == settings.value?.model)?.supportsImages == true)
 const modelLabel = computed((): string => settingsLoading.value ? '正在读取设置…' : settings.value == null ? '跟随电脑模型' : shortModelLabel(models.value.find((model: ModelOption): boolean => model.id == settings.value?.model)?.label ?? settings.value!.model) + ' ' + effortLabel(settings.value!.effort))
 // 连接模式变化时，另一条通道留下的未知结果和正式聊天编号仍能阻止重发。
@@ -284,11 +297,13 @@ async function loadProjects() {
       else error.value = '暂时无法确认电脑的新建聊天能力，请重新读取'
       return
     }
-    projects.value = JSON.parse<NewProject[]>(JSON.stringify(result['projects'])) ?? [] as NewProject[]
+    projects.value = newConversationProjects(result, mode)
     let remembered = ''
     try { const value = uni.getStorageSync('codex-mobile-new-project-' + hostId); if (typeof value == 'string') remembered = value } catch (_) {}
     const candidate = projectId.value.length > 0 ? projectId.value : remembered.length > 0 ? remembered : result.getString('selectedProjectId') ?? ''
-    const selected = projects.value.some((project: NewProject): boolean => project.id == candidate) ? candidate : ''
+    // 最后一个项目被移除后，唯一可用的「不使用项目」仍能接收原输入。
+    const selected = projects.value.some((project: NewProject): boolean => project.id == candidate) ? candidate :
+      projects.value.length == 1 && projects.value[0].projectless == true ? projects.value[0].id : ''
     if (selected != projectId.value) { closeNativeDraft(hostId, projectId.value); projectSettings.value = null }
     projectId.value = selected
     if (projectId.value.length > 0) { assignUnselectedDraft(hostId, projectId.value); loadSettings() }

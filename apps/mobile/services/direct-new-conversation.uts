@@ -9,28 +9,30 @@ import type { PermissionState } from './permissions.uts'
 import type { SelectedPlugin } from './plugins.uts'
 import { copyThreadMentions, SelectedThreadMention } from './thread-mentions.uts'
 
-type DirectCheckpoint = { threadId: string, pendingAction: string, pendingCommandId: string, completedThreadId: string }
+type DirectCheckpoint = { threadId: string, directoryId?: string, pendingAction: string, pendingCommandId: string, completedThreadId: string }
 type DirectSubmission = { text: string, images: DraftImage[], files: DraftFile[], plugins: SelectedPlugin[], choices: NewDraftChoices, threadMentionIds: string[], threadMentionRevision: number }
 type DirectTarget = { hostId: string, cacheNamespace: string, configurationRevision: number, generation: string }
-export type DirectNewConversationState = { key: string, threadId: string, pendingAction: string, pendingCommandId: string, completedThreadId: string, busy: boolean, outcomeUnknown: boolean, error: string }
+export type DirectNewConversationState = { key: string, threadId: string, directoryId: string, pendingAction: string, pendingCommandId: string, completedThreadId: string, busy: boolean, outcomeUnknown: boolean, error: string }
 
 const directStates = reactive<DirectNewConversationState[]>([])
 const directSubmissions = new Map<string, DirectSubmission>()
 const directThreadId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const directCommandId = /^[a-zA-Z0-9-]{16,80}$/
 
-// 本地仅保留原命令与会话编号；电脑、项目和配对更换后不恢复上一目标。
+// 本地仅保留原命令、聊天和独立目录编号，不持久化电脑路径。
 export function directNewConversationState(draft: NewDraft): DirectNewConversationState {
   const key = 'codex-mobile-direct-new-v1-' + JSON.stringify([draft.cacheNamespace, draft.hostId, draft.projectId])
   const found = directStates.find((state: DirectNewConversationState): boolean => state.key == key)
   if (found != null) return found
-  const state: DirectNewConversationState = { key, threadId: '', pendingAction: '', pendingCommandId: '', completedThreadId: '', busy: false, outcomeUnknown: false, error: '' }
+  const state: DirectNewConversationState = { key, threadId: '', directoryId: '', pendingAction: '', pendingCommandId: '', completedThreadId: '', busy: false, outcomeUnknown: false, error: '' }
   try {
     const saved = uni.getStorageSync(key)
     if (typeof saved == 'string' && saved.length > 0) {
       const record = JSON.parse<DirectCheckpoint>(saved)
       if (record == null || typeof record.threadId != 'string' || typeof record.completedThreadId != 'string' || typeof record.pendingAction != 'string' || typeof record.pendingCommandId != 'string') throw new Error('操作记录无效')
       if (record.threadId.length > 0 && !directThreadId.test(record.threadId)) throw new Error('会话编号无效')
+      state.directoryId = record.directoryId ?? ''
+      if (state.directoryId.length > 0 && !directThreadId.test(state.directoryId)) throw new Error('独立目录编号无效')
       const pending = record.pendingAction.length > 0
       if (pending && (!['create', 'settings', 'permissions', 'send'].includes(record.pendingAction) || !directCommandId.test(record.pendingCommandId) || (record.pendingAction != 'create' && record.threadId.length == 0))) throw new Error('待核对操作记录无效')
       if (!pending && record.pendingCommandId.length > 0) throw new Error('待核对操作记录缺少阶段')
@@ -46,8 +48,11 @@ export function directNewConversationState(draft: NewDraft): DirectNewConversati
 }
 
 // 先落盘后更新页面，保存失败时保留原保护，绝不继续发下一步写请求。
-function saveDirectCheckpoint(state: DirectNewConversationState, threadId: string, action: string = '', commandId: string = '', completedThreadId: string = '') {
-  uni.setStorageSync(state.key, JSON.stringify({ threadId, pendingAction: action, pendingCommandId: commandId, completedThreadId } as DirectCheckpoint))
+function saveDirectCheckpoint(state: DirectNewConversationState, threadId: string, action: string = '', commandId: string = '', completedThreadId: string = '', createdDirectoryId: string = '') {
+  const directoryId = threadId.length == 0 ? '' : createdDirectoryId.length > 0 ? createdDirectoryId : state.directoryId
+  if (directoryId.length > 0 && !directThreadId.test(directoryId)) throw new Error('独立目录编号无效')
+  uni.setStorageSync(state.key, JSON.stringify({ threadId, directoryId, pendingAction: action, pendingCommandId: commandId, completedThreadId } as DirectCheckpoint))
+  state.directoryId = directoryId
   state.threadId = threadId; state.pendingAction = action; state.pendingCommandId = commandId
   state.completedThreadId = completedThreadId; state.outcomeUnknown = commandId.length > 0
 }
@@ -90,6 +95,23 @@ function directPath(value: string): string {
   return /^[a-z]:/i.test(normalized) ? normalized.toLowerCase() : normalized
 }
 
+// 仅展示电脑明确声明的独立目录能力，空编号仍表示没有选择。发送前重新核对此列表。
+export function newConversationProjects(result: UTSJSONObject, mode: string): NewProject[] {
+  const projects = JSON.parse<NewProject[]>(JSON.stringify(result['projects'])) ?? [] as NewProject[]
+  const independent = result['projectless'] as UTSJSONObject | null
+  const id = independent?.getString('id') ?? '', root = independent?.getString('cwd') ?? ''
+  if (mode == 'cliDirect' && id.length > 0 && root.length > 0 && !projects.some((item: NewProject): boolean => item.id == id)) {
+    projects.unshift({ id, label: '不使用项目', cwd: root, projectless: true } as NewProject)
+  }
+  return projects
+}
+
+// 首发和回执恢复都要精确匹配同一子目录，不能只看是否位于公共父目录内。
+function matchesDirectDirectory(project: NewProject, state: DirectNewConversationState, cwd: string): boolean {
+  if (project.projectless == true) return directThreadId.test(state.directoryId) && directPath(cwd) == directPath(project.cwd) + '/chat-' + state.directoryId
+  return state.directoryId.length == 0 && directPath(cwd) == directPath(project.cwd)
+}
+
 // 重试或核对时重新读取所选项目，禁止把旧会话绑定到已切换目录的同名项目。
 async function directProject(draft: NewDraft, target: DirectTarget, requireThreadMentions: boolean = false, expectedMode: string = ''): Promise<NewProject> {
   assertDirectTarget(target)
@@ -98,7 +120,7 @@ async function directProject(draft: NewDraft, target: DirectTarget, requireThrea
   const mode = result.getString('newConversationMode') ?? ''
   if ((mode != 'desktopIpc' && mode != 'cliDirect') || (mode == 'cliDirect' && result.getString('connectionBackend') != 'cli') || (expectedMode.length > 0 && expectedMode != mode)) throw new Error('所选电脑的普通连接模式已变化，请重新读取项目')
   if (requireThreadMentions && result.getBoolean('supportsNewChatMentions') != true) throw new Error('当前电脑连接方式暂不支持随新聊天发送聊天引用，输入和引用已保留')
-  const projects = JSON.parse<NewProject[]>(JSON.stringify(result['projects'])) ?? [] as NewProject[]
+  const projects = newConversationProjects(result, mode)
   const project = projects.find((item: NewProject): boolean => item.id == draft.projectId)
   if (project == null || project.cwd.length == 0) throw new Error('原项目已变化，请重新选择电脑项目')
   return project
@@ -131,7 +153,9 @@ async function reconcileDirectStep(target: DirectTarget, state: DirectNewConvers
   const created = action == 'create' ? result?.getString('threadId') ?? '' : ''
   if (created.length > 0) {
     if (!directThreadId.test(created) || (state.threadId.length > 0 && state.threadId != created)) throw new Error('原创建回执的聊天编号不一致，请在电脑核对')
-    if (state.threadId.length == 0) saveDirectCheckpoint(state, created, action, commandId)
+    const directoryId = result?.getString('directoryId') ?? ''
+    if (state.threadId.length > 0 && state.directoryId != directoryId) throw new Error('原创建回执的目录编号不一致，请在电脑核对')
+    if (state.threadId.length == 0) saveDirectCheckpoint(state, created, action, commandId, '', directoryId)
   }
   if (outcome == 'unknown' && action == 'create' && created.length > 0 && draft != null) {
     // 编号已写入原账本时，静默查索引确认确实落盘。下一次仍由用户手动发送。
@@ -141,7 +165,7 @@ async function reconcileDirectStep(target: DirectTarget, state: DirectNewConvers
     assertDirectTarget(target)
     const snapshot = observed['snapshot'] as UTSJSONObject | null
     const cwd = snapshot?.getString('cwd') ?? ''
-    if (snapshot?.getString('threadId') != created || cwd.length == 0 || directPath(cwd) != directPath(project.cwd)) throw new Error('原创建尚未确认，请在电脑核对')
+    if (snapshot?.getString('threadId') != created || cwd.length == 0 || !matchesDirectDirectory(project, state, cwd)) throw new Error('原创建尚未确认，请在电脑核对')
     saveDirectCheckpoint(state, created)
   } else if (outcome == 'done' && failure != null && failure.getBoolean('outcomeUnknown') == false) {
     saveDirectCheckpoint(state, state.threadId)
@@ -185,7 +209,7 @@ export function acknowledgeDirectNewConversation(draft: NewDraft, threadId: stri
 function assertDirectThread(target: DirectTarget, state: DirectNewConversationState, project: NewProject) {
   assertDirectTarget(target)
   const snapshot = connection.snapshot
-  if (connection.activeThreadId != state.threadId || snapshot == null || snapshot.threadId != state.threadId || snapshot.readOnly == true || directPath(snapshot.cwd) != directPath(project.cwd)) throw new Error('电脑未确认所建聊天与项目，原编号和输入已保留')
+  if (connection.activeThreadId != state.threadId || snapshot == null || snapshot.threadId != state.threadId || snapshot.readOnly == true || !matchesDirectDirectory(project, state, snapshot.cwd)) throw new Error('电脑未确认所建聊天与项目，原编号和输入已保留')
   if (snapshot.messages.length > 0 || (snapshot.turns?.length ?? 0) > 0 || snapshot.activeTurnId.length > 0 || snapshot.status == 'active') {
     saveDirectCheckpoint(state, '')
     throw new Error('电脑已使用原聊天，手机输入已保留；再次发送会新建聊天')
@@ -291,7 +315,7 @@ export async function sendDirectNewConversation(draft: NewDraft, progress: (mess
       const created = await writeDirectStep(target, state, 'create', 'thread.create', { projectId: draft.projectId, title: title.length > 0 ? title : '新聊天' })
       const id = created.getString('threadId') ?? ''
       if (!directThreadId.test(id)) throw new Error('创建回执缺少有效聊天编号，请核对原操作')
-      saveDirectCheckpoint(state, id)
+      saveDirectCheckpoint(state, id, '', '', '', created.getString('directoryId') ?? '')
     }
     assertDirectTarget(target)
     const threadId = state.threadId

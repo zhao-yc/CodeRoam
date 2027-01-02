@@ -21,7 +21,7 @@ export function workspaceFixture(options = {}) {
   context.peekConversationPreview = (...args) => { if(cached)calls.push(['cache',...args]);return cached ? {} : null; };
   context.primeConversationPreview = options.prime ?? (() => Promise.resolve());
   const scope=vm.createContext(context);
-  const layout=fs.readFileSync('apps/mobile/services/workspace-layout.uts','utf8').replace(/\bexport /g,'');
+  const layout=['workspace-layout','conversation-opening'].map(name=>fs.readFileSync('apps/mobile/services/'+name+'.uts','utf8')).join('\n').replace(/\bexport /g,'');
   const component=fs.readFileSync('apps/mobile/components/chat-workspace/chat-workspace.uvue','utf8').match(/<script setup lang="uts">([\s\S]*?)<\/script>/)[1].replace(/^import .*\r?\n/gm,'');
   vm.runInContext(stripTypeScriptTypes(layout+'\n'+component,{mode:'transform'})+';globalThis.api={selected,selectedKey,mode,wide,detailWidth,detailMounted,creating,newReady,listPane,detailPane,selectConversation,openThread,openNewConversation,closeNewConversation,onConversationCreated,closeConversation,onConversationRemoved,syncNoticeNavigation,handleBack};',scope);
   const api=scope.api;

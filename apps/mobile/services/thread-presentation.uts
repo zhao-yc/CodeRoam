@@ -1,4 +1,5 @@
 import type { ComputerThread } from './thread-list.uts'
+import { isIndependentChatPath } from './conversation-opening.uts'
 import { taskState, threadIndicator } from './bridge.uts'
 
 export type ThreadGroup = { key: string, title: string, threads: ComputerThread[] }
@@ -60,6 +61,8 @@ function rememberRunningOrder(thread: ComputerThread) {
 function threadProject(thread: ComputerThread): ThreadProject {
   let path = thread.cwd.split('\\').join('/')
   while (path.endsWith('/') && path.length > 1) path = path.slice(0, -1)
+  // 独立聊天按电脑合并显示，不能为每个随机目录创建一个项目分组。
+  if (isIndependentChatPath(path)) return { key: 'independent:' + thread.hostId, path: '', name: '不使用项目' } as ThreadProject
   const name = path.split('/').pop() ?? ''
   return { key: 'project:' + JSON.stringify([thread.hostId, path]), path, name } as ThreadProject
 }
@@ -102,9 +105,9 @@ export function groupThreads(rows: ComputerThread[], sort: string, recentFirst: 
     if (sort == 'project') {
       const project = projects.get(thread.key)!
       key = project.key
-      title = project.path.length > 0 ? project.name : '未指定项目'
+      title = project.name.length > 0 ? project.name : '未指定项目'
       // 同名项目使用电脑名和完整路径区分，普通项目保留简洁名称。
-      if (duplicateProjects.has(project.name)) title += ' · ' + thread.hostLabel + ' · ' + project.path
+      if (duplicateProjects.has(project.name)) title += ' · ' + thread.hostLabel + (project.path.length > 0 ? ' · ' + project.path : '')
     } else if (sort == 'priority') {
       const rank = priority(thread)
       key = 'priority:' + rank.toString()

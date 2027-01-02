@@ -40,6 +40,7 @@
 <script setup lang="uts">
 import { computed, ref, watch, onUnmounted } from 'vue'
 import { bridge, connection, Computer, ThreadSummary } from '../../services/bridge.uts'
+import { conversationProjectName } from '../../services/conversation-opening.uts'
 import AppIcon from '../app-icon/app-icon.uvue'
 type UsageWindow = { label: string, remainingPercent: number }
 type MenuComputer = { hostId: string, label: string, online: boolean, usageLoading: boolean, usageNote: string, accountLabel: string, windows: UsageWindow[], threads: ThreadSummary[], loading: boolean, loadingMore: boolean, loaded: boolean, more: boolean, archiveError: string }
@@ -119,7 +120,7 @@ function syncEntries() {
 }
 
 function showArchives() { if (!props.visible) return; section.value = 'archives'; refreshArchives() }
-function projectName(cwd: string): string { const parts = cwd.split('\\').join('/').split('/').filter((part: string): boolean => part.length > 0); return parts.length > 0 ? parts[parts.length - 1] : cwd }
+function projectName(cwd: string): string { return conversationProjectName('未指定项目', cwd) }
 // 退场期间冻结菜单内容，并作废额度和归档的在途回执。
 watch((): string => props.visible.toString() + ':' + props.computerId + ':' + connection.configurationRevision + ':' + connection.connected + ':' + connection.computers.map((computer: Computer): string => computer.id + ':' + computer.label + ':' + computer.online).join('|'), () => {
   if (props.visible) syncEntries()

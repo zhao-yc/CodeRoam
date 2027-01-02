@@ -561,6 +561,62 @@ test('明确直连能力时读取设置，点击发送才创建聊天并提交�
   assert.equal(f.calls.some(call => call.method.startsWith('thread.draft.')), false);
 });
 
+test('不使用项目是电脑声明的独立目标，切换保留文字且只在发送时创建', async () => {
+  const f = await directComponentFixture(true);
+  const independent = { id: 'coderoam:projectless', cwd: '/example/independent' };
+  const directoryId = '22222222-3333-4444-8555-666666666666';
+  const saved = { id: 'project-a', label: '示例项目', cwd: '/example' };
+  let projects = [saved];
+  f.hooks.set('projects.list', () => ({ newConversationMode:'cliDirect', connectionBackend:'cli', projects, projectless:independent, selectedProjectId:saved.id }));
+  f.hooks.set('thread.create', () => ({threadId:directThreadId, directoryId}));
+  const open = f.bridge.openCreatedThread.bind(f.bridge);
+  let directory = '11111111-3333-4444-8555-666666666666';
+  f.bridge.openCreatedThread = async id => {
+    await open(id);
+    f.connection.snapshot.cwd = independent.cwd + '/chat-' + directory;
+  };
+  await f.loadProjects(); await tick();
+  assert.equal(f.projectId.value, saved.id);
+  f.draft.value.input.text = '保留输入';
+  f.chooseProject(independent.id); await tick();
+  assert.equal(f.draft.value.input.text, '保留输入');
+  assert.equal(f.storage.get('codex-mobile-new-project-pc-a'), independent.id);
+  assert.equal(f.calls.at(-1).params.projectId, independent.id);
+  assert.equal(f.calls.some(call => call.write), false);
+  f.chooseProject(saved.id); await tick();
+  projects = [];
+  await f.loadProjects(); await tick();
+  assert.equal(f.projectId.value, independent.id);
+  assert.equal(f.canSend.value, true);
+  await f.send();
+  assert.match(f.error.value, /电脑未确认/);
+  assert.equal(f.calls.some(call=>call.method === 'turn.send'), false);
+  assert.equal(f.draft.value.input.text, '保留输入');
+  directory = directoryId;
+  await f.send();
+  const writes = f.calls.filter(call => call.write);
+  assert.deepEqual(writes.map(call => call.method), ['thread.create', 'turn.send']);
+  assert.equal(writes[0].params.projectId, independent.id);
+  assert.equal('cwd' in writes[0].params, false);
+  assert.equal(writes[1].params.text, '保留输入');
+});
+
+test('旧连接缺少独立目录能力时不沿用记住的选择，也不改发到首个项目', async () => {
+  const f = fixture({component:true,storage:new Map([['codex-mobile-new-project-pc-a','coderoam:projectless']])});
+  f.hooks.set('projects.list', () => ({
+    newConversationMode:'cliDirect', connectionBackend:'cli', selectedProjectId:'project-a',
+    projects:[{id:'project-a',label:'示例项目',cwd:'/example'}],
+  }));
+  f.props.expanded = true;
+  await f.loadProjects(); await tick();
+  f.chooseProject('coderoam:projectless');
+  f.draft.value.input.text = '等待重新选择';
+  await f.send();
+  assert.equal(f.projectId.value,'');
+  assert.equal(f.canSend.value,false);
+  assert.equal(f.calls.some(call=>call.write),false);
+});
+
 test('CLI 独立新建沿用实例守卫，选择计划模式时仅更新本聊天', async () => {
   const f = await directComponentFixture(true);
   assert.equal(f.newConversationMode.value, 'cliDirect');

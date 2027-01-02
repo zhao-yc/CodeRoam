@@ -273,6 +273,38 @@ async function request(method,params={},extra={}) {
   return result.result;
 }
 const event = (match,label) => next(m=>m.type==='event' && match(m.snapshot),label);
+
+// 在合成用户目录核验真实 CLI 的工作目录、首发守卫和同一命令去重，不向真实账号创建聊天。
+async function checkProjectless(host = {}) {
+  const call = (method,params={},extra={}) => request(method,params,{...host,...extra});
+  const {projectless,selectedProjectId} = await call('projects.list');
+  const {id:projectId} = projectless;
+  assert.equal(selectedProjectId,host.hostId ? 'saved-project' : '');
+  const base = path.join(root,'Documents','Codex');
+  assert.equal(projectless.cwd,base);
+  const directories = () => fs.existsSync(base) ? fs.readdirSync(base) : [];
+  const before = directories();
+  assert.equal((await call('thread.create.settings',{projectId})).settings.effort,'medium');
+  assert.ok((await call('thread.create.permissions',{projectId})).options.length);
+  assert.equal((await call('thread.create.plugins',{projectId})).supportsPluginSelection,true);
+  assert.deepEqual(directories(),before);
+  const requestId = randomUUID();
+  const created = await call('thread.create',{projectId},{requestId});
+  assert.deepEqual(await call('thread.create',{projectId},{requestId}),created);
+  const {threadId} = created;
+  const {snapshot} = await call('thread.watch',{threadId});
+  const added = directories().filter(name=>!before.includes(name));
+  assert.deepEqual(added,['chat-'+created.directoryId]);
+  assert.equal(snapshot.cwd,path.join(projectless.cwd,added[0]));
+  assert.equal(fs.realpathSync(snapshot.cwd),fs.realpathSync(path.join(base,added[0])));
+  assert.notEqual(fs.realpathSync(snapshot.cwd),fs.realpathSync(cwd));
+  const guard = {permissionRevision:snapshot.permissionSettings.revision,confirmedFullAccess:false};
+  await call('turn.send',{threadId,text:'独立聊天测试'},{firstMessageGuard:guard});
+  await event(s=>s.threadId===threadId && !s.activeTurnId && s.messages.some(m=>m.text==='合成回复'),'独立聊天首发');
+  await call('thread.unwatch',{threadId});
+  return threadId;
+}
+
 async function checkReplyImages(snapshot,extra={}) {
   const row = snapshot.messages.find(m=>m.role==='assistant' && m.imageCount===3);
   assert.ok(row,'助手本地图片应出现在快照中');
@@ -309,13 +341,14 @@ try {
   const second = secondHome;
   fs.mkdirSync(second);
   fs.copyFileSync(path.join(home,'config.toml'),path.join(second,'config.toml'));
-  const connect = async (multiInstance=false) => {
-    const config = {hostId,token:hostToken,relayUrl,codexHome:home,cliWorkspaces:[cwd],multiInstance,
+  const connect = async (multiInstance=false,restricted=true) => {
+    const config = {hostId,token:hostToken,relayUrl,codexHome:home,cliWorkspaces:restricted?[cwd]:undefined,multiInstance,
       dataPath:root,cliHomes:[second],codexCliPath:executable,connectionBackend:'cli'};
     const file = path.join(root,'bridge.json');
     fs.writeFileSync(file,JSON.stringify(config),{mode:0o600});
     const env = {CODEX_HOME:home};
     for (const k of ['PATH','SystemRoot','TEMP','TMP','LOCALAPPDATA','USERPROFILE','HOME','ProgramFiles','APPDATA']) if (process.env[k]) env[k] = process.env[k];
+    env.USERPROFILE = env.HOME = root;
     // 模拟桌面父管道，实际运行 Rust 守护和桥接。结束测试时只关闭管道。
     worker = spawn(backend,['--coderoam-worker','supervisor'],{cwd,env,windowsHide:true,stdio:['pipe','pipe','ignore']});
     const output=createInterface({input:worker.stdout});
@@ -340,7 +373,9 @@ try {
     return hosts.find(h=>h.id!==hostId);
   };
   await connect();
-  const {projects} = await request('projects.list'), projectId = projects[0].id;
+  const {projects,projectless} = await request('projects.list'), projectId = projects[0].id;
+  assert.equal(projectless,undefined);
+  await assert.rejects(request('thread.create',{projectId:'coderoam:projectless'}),/PROJECT_NOT_FOUND/);
   const defaults = await request('thread.create.settings',{projectId});
   assert.equal(defaults.settings.effort,'medium');
   assert.equal(defaults.models.find(m=>m.id===defaults.settings.model)?.supportsImages,true);
@@ -424,6 +459,18 @@ try {
   console.log('通过：普通启动、多实例恢复与第二实例助手表格三图，拒绝跨实例及退订读取');
   await checkFeatures(projectId,secondHost);
   console.log('通过：多实例重启读回、纯图片续聊、第二实例新建图文，拒绝跨实例及取消订阅后读取');
+  await disconnect();
+  await connect(false,false);
+  const independent = await checkProjectless();
+  await disconnect();
+  fs.writeFileSync(path.join(second,'.codex-global-state.json'),JSON.stringify({
+    'local-projects':{saved:{id:'saved-project',name:'合成项目',rootPaths:[cwd]}},
+  }));
+  const another = await connect(true,false);
+  const target = {hostId:another.id,expectedGeneration:another.instanceGeneration};
+  await assert.rejects(request('thread.watch',{threadId:independent},target),/THREAD_NOT_FOUND/);
+  await checkProjectless(target);
+  console.log('通过：普通启动无项目首发、多实例保留原项目默认值、独立目录与跨实例隔离');
 } finally {
   phone?.terminate();
   await disconnect();

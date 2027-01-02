@@ -33,6 +33,8 @@ test('项目加载期间沿用列表名称，快照支持两种路径分隔符�
   assert.equal(context.projectName('列表项目',''),'列表项目');
   assert.equal(context.projectName('列表项目','   '),'列表项目');
   assert.equal(context.projectName('未指定项目',''),'未指定项目');
+  assert.equal(context.projectName('','C:\\Example\\Documents\\Codex\\chat-11111111-2222-4333-8444-555555555555\\'),'不使用项目');
+  assert.equal(context.projectName('','/example/Documents/Codex/chat-demo'),'chat-demo');
   assert.equal(context.projectName('',''),'聊天');
   for(const cwd of ['C:\\workspace\\新项目\\','/workspace/新项目/','/workspace/新项目']) {
     assert.equal(context.projectName('列表项目',cwd),'新项目');
