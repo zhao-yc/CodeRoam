@@ -25,7 +25,8 @@ async fn online_ephemeral_reply() {
     let mut retries = 0;
     timeout(Duration::from_secs(145), async {
         while server.sessions[&id].current().is_some() {
-            let f = server.frames.recv().await.unwrap();
+            let (source, frame) = server.receive().await;
+            let f = frame.unwrap();
             assert!(f["id"].is_null(), "本次验收不接受工具操作");
             if f["params"]["threadId"] == id {
                 delta |= f["method"] == "item/agentMessage/delta";
@@ -33,7 +34,7 @@ async fn online_ephemeral_reply() {
                     retries += 1;
                 }
             }
-            server.consume(&f).await.unwrap();
+            server.consume(source.as_deref(), &f).await.unwrap();
         }
     })
     .await
@@ -238,4 +239,28 @@ fn questions_require_one_answer_per_id_and_the_original_turn() {
     request["id"] = json!(2);
     request["params"]["questions"][0]["isSecret"] = json!(true);
     assert!(!c.question(&request));
+}
+
+#[test]
+fn idle_writer_detaches_without_losing_subscribers_or_claiming_an_external_lock() {
+    let mut s = Conversation::new(&fixture()).unwrap();
+    s.devices.insert("phone".into());
+    s.touched -= Duration::from_secs(10);
+    assert!(!s.ready_to_release());
+    s.state["turns"][0]["status"] = json!("completed");
+    s.goal = Some(json!({"status":"active"}));
+    assert!(!s.ready_to_release());
+    s.goal = None;
+    s.needs_guard = true;
+    assert!(!s.ready_to_release());
+    s.needs_guard = false;
+    assert!(s.ready_to_release());
+    s.detach();
+    assert!(!s.read_only() && !s.ready_to_release());
+    assert!(s.devices.contains("phone"));
+    assert_ne!(s.snapshot()["readOnly"], true);
+    s.lost_writer();
+    let paused = s.snapshot();
+    assert_eq!(paused["readOnly"], true);
+    assert_eq!(paused["syncPaused"], true);
 }

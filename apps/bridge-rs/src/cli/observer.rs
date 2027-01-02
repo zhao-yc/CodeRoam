@@ -1,11 +1,61 @@
 use super::*;
 use tokio::time::Instant;
 
-/// 只读观察共享历史。任务完成与释放写入权是两个事件，不能以空闲作为可写依据。
+/// 跟随共享历史。available 只允许准备输入，真正写入仍须恢复同一聊天并核对末轮。
 #[derive(PartialEq, Eq)]
 pub(super) struct Observer {
     paused: bool,
+    available: bool,
     activity: &'static str,
+}
+
+impl Conversation {
+    /// 释放后保留手机订阅和输入能力，只有实际写入时才重新申请原聊天。
+    pub fn detach(&mut self) {
+        self.observer = Some(Observer {
+            paused: false,
+            available: true,
+            activity: "",
+        });
+        self.touched = Instant::now();
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.observer
+            .as_ref()
+            .is_some_and(|o| o.paused || !o.available)
+    }
+
+    pub fn ready_to_release(&self) -> bool {
+        self.observer.is_none()
+            && self.current().is_none()
+            && self.busy.is_none()
+            && self.queue.is_empty()
+            && self.approvals.is_empty()
+            && self.questions.is_empty()
+            && !self.goal.as_ref().is_some_and(|g| g["status"] == "active")
+            && if self.needs_guard {
+                self.devices.is_empty() && self.touched.elapsed() >= Duration::from_secs(30)
+            } else {
+                self.touched.elapsed() >= Duration::from_millis(500)
+            }
+    }
+
+    /// 异常断开时旧审批与队列不能交给新进程重放，待重新核对历史后才允许新请求。
+    pub fn lost_writer(&mut self) {
+        self.busy = None;
+        self.approvals.clear();
+        self.questions.clear();
+        self.queue.clear();
+        self.state["requests"] = json!([]);
+        self.touched = Instant::now() - Duration::from_secs(3);
+        self.observer = Some(Observer {
+            paused: true,
+            available: false,
+            activity: "",
+        });
+        self.dirty = true;
+    }
 }
 
 impl Observer {
@@ -109,12 +159,19 @@ impl Server {
         if !row["turns"].is_array() {
             return Err(BAD);
         }
-        let activity = progress(&mut row);
+        let held = row["status"]["type"] == "active"
+            || list_activity::has_writer(
+                &self.home.join("thread-writer-locks"),
+                thread_id(&row["id"])?,
+            );
+        let activity = if held { progress(&mut row) } else { "" };
         let mut result = json!({});
         result["thread"] = row;
         let mut session = Conversation::new(&result)?;
+        session.settings = conversation::settings(&result["thread"]);
         session.observer = Some(Observer {
             paused: false,
+            available: !held && session.current().is_none(),
             activity,
         });
         session.dirty = false;
@@ -141,7 +198,18 @@ impl Server {
             turns = self.recent_turns(id, 30).await?;
         }
         let mut fresh = self.observe(row, turns).await?;
-        let was_active = self.sessions[id].current().map(str::to_owned);
+        let old = &self.sessions[id];
+        let was_active = old.current().map(str::to_owned);
+        if !fresh.read_only() && (old.read_only() || !same) {
+            fresh.supports_images = images::supported(&self.model(&fresh.settings["model"]).await?);
+            fresh.hydrate(self, &Value::Null).await?;
+        } else if !fresh.read_only() {
+            fresh.settings = old.settings.clone();
+            fresh.permissions = old.permissions.clone();
+            fresh.supports_images = old.supports_images;
+            fresh.unread = old.unread;
+            fresh.goal = old.goal.clone();
+        }
         if same {
             // 不反复复制历史中的大图。完成所有可能失败的读取后再交换已投影的旧回合。
             let old = self.sessions.get_mut(id).ok_or(MISSING)?;
@@ -176,20 +244,8 @@ impl Instance {
         let Some(id) = next else {
             return Ok(());
         };
-        // 锁探测只用来减少冲突请求。必须由本实例 thread/resume 成功后才能恢复发送。
-        let mut result = server.refresh_observer(&id).await;
-        if result.as_ref().is_ok_and(|(s, _)| s.current().is_none())
-            && !list_activity::has_writer(&self.home.join("thread-writer-locks"), &id)
-        {
-            match self.open(server, &id, false).await {
-                Ok(mut owned) if owned.observer.is_none() => {
-                    owned.dirty = true;
-                    result = Ok((owned, true));
-                }
-                Err(e @ (MISSING | CHANGED | LOST)) => result = Err(e),
-                _ => {}
-            }
-        }
+        // 轮询只更新历史和可用状态。自动 resume 会让刚释放的聊天再次挡住桌面。
+        let result = server.refresh_observer(&id).await;
         let s = server.sessions.get_mut(&id).ok_or(MISSING)?;
         match result {
             Ok((mut fresh, changed)) => {
@@ -198,6 +254,8 @@ impl Instance {
                     || s.observer != fresh.observer
                     || s.state["title"] != fresh.state["title"];
                 fresh.devices = std::mem::take(&mut s.devices);
+                fresh.uploads = std::mem::take(&mut s.uploads);
+                fresh.needs_guard = s.needs_guard;
                 *s = fresh;
             }
             Err(LOST) => return Err(LOST),

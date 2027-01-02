@@ -164,7 +164,7 @@ impl Conversation {
         self.timeline(&mut v);
         v["notificationState"] = self.notifications();
         v["supportsHistoryPages"] = json!(true);
-        if let Some(observer) = &self.observer {
+        if let Some(observer) = self.observer.as_ref().filter(|_| self.read_only()) {
             observer.project(&mut v);
             return v;
         }

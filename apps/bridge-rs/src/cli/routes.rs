@@ -189,57 +189,87 @@ impl Instance {
         Ok(result)
     }
 
-    /// 先核对账号和项目归属。预取仅访问历史，正式订阅才申请恢复同一条聊天。
-    pub(super) async fn open(
-        &mut self,
-        server: &mut Server,
-        id: &str,
-        read: bool,
-    ) -> Result<Conversation> {
+    /// 查看和后台重连不申请写锁。模型来自已保存记录，权限以写入前的 resume 回执为准。
+    async fn open(&mut self, server: &mut Server, id: &str, read: bool) -> Result<Conversation> {
         if server.sessions.len() >= 32 && !server.sessions.contains_key(id) {
             return Err(BUSY);
         }
         let row = server.indexed_thread(id).await?;
         let turns = server.recent_turns(id, 30).await?;
-        // 对方仍持有写入权时，只订阅已保存的进度。普通预取不创建订阅。
-        let active = row["status"]["type"] == "active";
-        let mut result = if read {
-            server
-                .call(
-                    "thread/read",
-                    json!({"threadId":id,"includeTurns":turns.is_none()}),
-                )
-                .await?
-        } else if active || list_activity::has_writer(&self.home.join("thread-writer-locks"), id) {
-            return server.observe(row, turns).await;
-        } else {
-            let mut params = json!({"threadId":id});
-            if turns.is_some() {
-                params["excludeTurns"] = json!(true);
-            }
-            match server.call("thread/resume", params).await {
-                Ok(result) => result,
-                Err(IN_USE) => return server.observe(row, turns).await,
-                Err(e) => return Err(e),
-            }
-        };
-        if result["thread"]["id"] != id || result["thread"]["cwd"] != row["cwd"] {
-            return Err(CHANGED);
-        }
-        if let Some(turns) = turns {
-            if result["thread"]["turns"]
-                .as_array()
-                .is_none_or(|a| a.is_empty())
-            {
-                result["thread"]["turns"] = turns;
-            }
-        }
-        let mut session = Conversation::new(&result)?;
-        if !read {
-            session.supports_images = images::supported(&server.model(&result["model"]).await?);
-            session.hydrate(server, &result).await?;
+        let mut session = server.observe(row, turns).await?;
+        if !read && !session.read_only() {
+            session.supports_images =
+                images::supported(&server.model(&session.settings["model"]).await?);
+            session.hydrate(server, &Value::Null).await?;
         }
         Ok(session)
+    }
+
+    /// 写入时在同一账号、工作区和末轮上重新取得独占权。桌面抢先写入时保留原输入，不代发。
+    async fn acquire(&mut self, server: &mut Server, id: &str) -> Result<()> {
+        let previous = &server.sessions[id];
+        if previous.read_only() {
+            return Err(IN_USE);
+        }
+        if previous.observer.is_none() {
+            return Ok(());
+        }
+        let cwd = previous.state["cwd"].clone();
+        let last = |s: &Conversation| {
+            s.state["turns"]
+                .as_array()
+                .and_then(|a| a.last())
+                .map(|v| (v["turnId"].clone(), v["status"].clone()))
+        };
+        let expected = last(previous);
+        let mut writer = server.begin_writer().await?;
+        let row = writer.indexed_thread(id).await?;
+        if row["cwd"] != cwd {
+            return Err(CHANGED);
+        }
+        if row["status"]["type"] == "active"
+            || list_activity::has_writer(&self.home.join("thread-writer-locks"), id)
+        {
+            return Err(IN_USE);
+        }
+        let mut result = writer
+            .call("thread/resume", json!({"threadId":id,"excludeTurns":true}))
+            .await?;
+        if result["thread"]["id"] != id || result["thread"]["cwd"] != cwd {
+            return Err(CHANGED);
+        }
+        if result["thread"]["status"]["type"] == "active" {
+            return Err(IN_USE);
+        }
+        result["thread"]["turns"] = match writer.recent_turns(id, 30).await? {
+            Some(turns) => turns,
+            None => {
+                let mut r = writer
+                    .call("thread/read", json!({"threadId":id,"includeTurns":true}))
+                    .await?;
+                if r["thread"]["id"] != id || r["thread"]["cwd"] != cwd {
+                    return Err(CHANGED);
+                }
+                r["thread"]["turns"].take()
+            }
+        };
+        if !result["thread"]["turns"].is_array() {
+            return Err(BAD);
+        }
+        let mut owned = Conversation::new(&result)?;
+        if owned.current().is_some() || last(&owned) != expected {
+            return Err(error("STALE_TURN", "聊天已更新，请核对最新消息后再发送"));
+        }
+        owned.supports_images = images::supported(&server.model(&result["model"]).await?);
+        owned.hydrate(&mut writer, &result).await?;
+        server.attach_writer(id, writer)?;
+        let s = server.sessions.get_mut(id).ok_or(MISSING)?;
+        owned.devices = std::mem::take(&mut s.devices);
+        owned.uploads = std::mem::take(&mut s.uploads);
+        owned.needs_guard = s.needs_guard;
+        owned.dirty = true;
+        *s = owned;
+        Ok(())
     }
 
     async fn watch(&mut self, server: &mut Server, r: &RelayRequest) -> Result<Value> {
@@ -265,7 +295,7 @@ impl Instance {
             }
         };
         let mut snapshot = session.snapshot();
-        let observing = session.observer.is_some();
+        let observing = session.read_only();
         if read {
             snapshot["liveReadOnly"] = json!(false);
             snapshot["readOnly"] = json!(true);
@@ -274,7 +304,10 @@ impl Instance {
             snapshot["queuedMessages"] = json!([]);
         } else {
             session.devices.insert(r.device_id.clone());
-            session.touched = Instant::now();
+            // 重连和重复查看不推迟空闲释放，也不能让观察者一直错过下一次核对。
+            if session.needs_guard {
+                session.touched = Instant::now();
+            }
         }
         Ok(
             json!({"snapshot":snapshot,"epoch":self.generation,"seq":self.seq,"cliActivated":!read&&!observing&&p["activate"]==true}),
@@ -299,7 +332,8 @@ impl Instance {
             return Err(BUSY);
         }
         let cwd = self.project(server, p).await?;
-        let r = server.call("thread/start", json!({"cwd":cwd})).await?;
+        let mut writer = server.begin_writer().await?;
+        let r = writer.call("thread/start", json!({"cwd":cwd})).await?;
         let id = thread_id(&r["thread"]["id"]).map_err(|_| UNKNOWN)?;
         let result = json!({"threadId":id});
         self.journal
@@ -316,7 +350,11 @@ impl Instance {
         session.supports_images =
             images::supported(&server.model(&r["model"]).await.map_err(|_| UNKNOWN)?);
         session.needs_guard = true;
-        session.hydrate(server, &r).await.map_err(|_| UNKNOWN)?;
+        session
+            .hydrate(&mut writer, &r)
+            .await
+            .map_err(|_| UNKNOWN)?;
+        server.attach_writer(id, writer)?;
         server.sessions.insert(id.to_owned(), session);
         if let Some(title) = p["title"].as_str() {
             server
@@ -341,15 +379,13 @@ impl Instance {
             return self.create(server, p, permit).await;
         }
         let id = thread_id(&p["threadId"])?;
-        let session = server
+        server
             .sessions
-            .get_mut(id)
+            .get(id)
             .filter(|s| s.devices.contains(&r.device_id))
             .ok_or(MISSING)?;
-        // 共享历史不转移写入权。旧手机版即使带末轮编号，也不能向原执行者送入消息。
-        if session.observer.is_some() {
-            return Err(IN_USE);
-        }
+        self.acquire(server, id).await?;
+        let session = &server.sessions[id];
         match r.method.as_str() {
             "turn.send" | "turn.steer" | "turn.retry" => {
                 self.refresh = true;
@@ -458,7 +494,7 @@ impl Instance {
                 let s = server
                     .sessions
                     .get(thread_id(&p["threadId"])?)
-                    .filter(|s| s.devices.contains(&r.device_id) && s.observer.is_none())
+                    .filter(|s| s.devices.contains(&r.device_id) && !s.read_only())
                     .ok_or(MISSING)?;
                 let cwd = s.state["cwd"].as_str().ok_or(BAD)?.to_owned();
                 server.plugins(&cwd).await
@@ -471,7 +507,7 @@ impl Instance {
                     .get_mut(id)
                     .filter(|s| s.devices.contains(&r.device_id))
                     .ok_or(MISSING)?;
-                if s.observer.is_some() {
+                if s.read_only() {
                     return Err(IN_USE);
                 }
                 s.upload(r)
@@ -513,7 +549,7 @@ impl Instance {
                     .get(id)
                     .filter(|s| s.devices.contains(&r.device_id))
                     .ok_or(MISSING)?;
-                if s.observer.is_some() {
+                if s.read_only() {
                     return Err(IN_USE);
                 }
                 if r.method == "thread.read" {
@@ -530,7 +566,7 @@ impl Instance {
                     s.devices.remove(&r.device_id);
                     s.touched = Instant::now();
                     if s.observer.is_some() && s.devices.is_empty() {
-                        // 只读观察从未恢复会话，不能向原执行者发送取消订阅。
+                        // 跟随记录不持有执行管道，最后一台设备离开时可直接停止。
                         server.sessions.remove(id);
                     }
                 }

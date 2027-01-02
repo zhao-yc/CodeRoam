@@ -213,6 +213,7 @@ impl Server {
         };
         self.call(method, json!({"threadId":id})).await?;
         self.sessions.remove(id);
+        self.release_writer(id).await;
         if !matches!(self.indexed_thread(id).await, Err(MISSING)) {
             return Err(UNKNOWN);
         }

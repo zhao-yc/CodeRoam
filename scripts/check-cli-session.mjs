@@ -11,7 +11,7 @@ import { WebSocket } from 'ws';
 import { createRelay } from '../apps/relay/server.mjs';
 import { tokenHash } from '../packages/protocol/contracts.mjs';
 import { createInterface } from 'node:readline';
-import { checkObserver } from './cli-observer-check.mjs';
+import { checkHandoff, checkObserver } from './cli-observer-check.mjs';
 
 // 只让真实 CLI 连接临时回环模型，既不使用本机账号，也不向公网发送会话。
 const executable = process.argv[2] || process.env.CODEX_CLI_PATH;
@@ -20,6 +20,7 @@ assert.ok(fs.statSync(backend).isFile(), '请先编译 Rust 后台程序');
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'coderoam-cli-'));
 const home = path.join(root,'home'), cwd = path.join(root,'workspace');
 fs.mkdirSync(home); fs.mkdirSync(cwd);
+const secondHome = path.join(root,'other');
 let calls = 0, scenario = '', finishHeld;
 // 将每种写操作限定在本次新建的合成会话里，两种启动方式复用相同的断言。
 async function checkFeatures(projectId,host={}) {
@@ -67,6 +68,8 @@ async function checkFeatures(projectId,host={}) {
   await run('turn.send',{text:'开始验证队列',choices:{mode:'default'}});
   const expectedTurnId=(await wait(s=>s.activeTurnId,'忙时操作')).snapshot.activeTurnId;
   await assert.rejects(run('turn.steer',{text:'错误回合',expectedTurnId:'old'}),/STALE_TURN/);
+  await checkHandoff({executable,home:host.hostId?secondHome:home,cwd,projectId,call,event,next});
+  assert.equal((await run('thread.watch')).snapshot.activeTurnId,expectedTurnId,'交接另一聊天不能中断在途任务');
   const options = await run('thread.settings.read');
   const available = options.models.find(m=>m.id===options.settings.model)?.efforts ?? [];
   if (available.length) await run('thread.settings.update',{changes:{effort:available[0]}});
@@ -228,7 +231,7 @@ try {
   const relayUrl = 'ws://127.0.0.1:'+port+'/ws';
   phone = new WebSocket(relayUrl,{headers:{Authorization:'Bearer '+phoneToken}});
   phone.on('message',bytes=>frames.push(JSON.parse(bytes.toString())));
-  const second = path.join(root,'other');
+  const second = secondHome;
   fs.mkdirSync(second);
   fs.copyFileSync(path.join(home,'config.toml'),path.join(second,'config.toml'));
   const connect = async (multiInstance=false) => {

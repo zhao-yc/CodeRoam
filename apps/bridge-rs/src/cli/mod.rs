@@ -96,7 +96,7 @@ struct Instance {
 }
 
 impl Instance {
-    /// 一个目录独占一个 CLI 子进程和回执账本，CLI 重启后旧订阅、旧审批及旧代次全部失效。
+    /// 一个目录独占一组 CLI 连接和回执账本，目录连接重启后旧订阅、旧审批及旧代次全部失效。
     async fn run(mut self, path: PathBuf, mut rx: mpsc::Receiver<Input>) {
         loop {
             let server = tokio::select! {
@@ -137,10 +137,16 @@ impl Instance {
                             },
                             None=>{server.close().await;return;}
                         },
-                        frame=server.frames.recv()=>{
-                            let Some(f)=frame else{break};
-                            if matches!(f["method"].as_str(),Some("turn/completed"|"turn/started"|"thread/name/updated"|"serverRequest/resolved"))||f["id"].is_number(){self.refresh=true;}
-                            if server.consume(&f).await.is_err(){break;}
+                        (source, frame)=server.receive()=>{
+                            if let Some(f) = frame {
+                                if matches!(f["method"].as_str(),Some("turn/completed"|"turn/started"|"thread/name/updated"|"serverRequest/resolved"))||f["id"].is_number(){self.refresh=true;}
+                                if server.consume(source.as_deref(), &f).await.is_err() {
+                                    server.disconnected(source.as_deref()).await;
+                                }
+                            } else {
+                                self.refresh=true;
+                                server.disconnected(source.as_deref()).await;
+                            }
                         },
                         _=tick.tick()=>if self.flush(&mut server).await.is_err(){break;},
                     }
@@ -167,9 +173,17 @@ impl Instance {
 
     async fn flush(&mut self, server: &mut Server) -> Result<()> {
         self.poll_observer(server).await?;
-        server.send_next().await?;
+        match server.send_next().await {
+            Ok(()) => {}
+            Err(LOST) if !server.broken => self.refresh = true,
+            Err(e) => return Err(e),
+        }
         let mut idle = vec![];
+        let mut release = vec![];
         for (id, s) in &mut server.sessions {
+            if s.ready_to_release() {
+                release.push(id.clone());
+            }
             if s.devices.is_empty()
                 && s.busy.is_none()
                 && s.current().is_none()
@@ -189,11 +203,16 @@ impl Instance {
                 s.dirty = false;
             }
         }
+        for id in release {
+            server.release_writer(&id).await;
+            if let Some(s) = server.sessions.get_mut(&id) {
+                s.detach();
+            }
+        }
         for id in idle {
-            server.sessions.remove(&id);
-            server
-                .call("thread/unsubscribe", json!({"threadId":id}))
-                .await?;
+            if server.sessions[&id].observer.is_some() {
+                server.sessions.remove(&id);
+            }
         }
         // 外部桌面的开始和结束不会通知这个 CLI。只在有人订阅且允许后台同步时补查。
         if !self.viewers.is_empty()

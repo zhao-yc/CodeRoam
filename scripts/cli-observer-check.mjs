@@ -1,6 +1,41 @@
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
 import { CliAppServer, resolveCli } from '../apps/bridge/cli-app-server.mjs';
+
+// 另一条手机任务仍在运行时，已完成的聊天必须单独交还给同目录的另一个官方进程。
+export async function checkHandoff({executable,home,cwd,projectId,call,event,next}) {
+  const {threadId}=await call('thread.create',{projectId,title:'合成交接'});
+  const watch=async()=> (await call('thread.watch',{threadId,activate:true})).snapshot;
+  const first=await watch();
+  const firstMessageGuard={permissionRevision:first.permissionSettings.revision,confirmedFullAccess:false};
+  await call('turn.send',{threadId,text:'手机创建并完成'},{firstMessageGuard});
+  await event(s=>s.threadId===threadId && s.latestTurn?.status==='completed','等待交接');
+  // 保持手机详情可见，再离开并立即重开，覆盖原来的取消订阅延迟窗口。
+  await delay(1800);
+  assert.ok(!(await watch()).readOnly);
+  await call('thread.unwatch',{threadId});
+  assert.ok(!(await watch()).readOnly);
+  let occupied;
+  const desktop=new CliAppServer({executable:await resolveCli(executable),home,cwd});
+  try {
+    await desktop.initialize();
+    const {thread}=await desktop.call('thread/resume',{threadId});
+    assert.equal(thread.id,threadId);
+    occupied=await event(s=>s.threadId===threadId && s.liveReadOnly,'桌面接手');
+    await assert.rejects(call('turn.send',{threadId,text:'不得抢写'}),/THREAD_IN_USE/);
+    assert.equal((await desktop.call('thread/queue/list',{threadId})).data.length,0);
+  } finally {
+    await desktop.close();
+  }
+  await next(e=>e.type==='event' && e.seq>occupied.seq && e.snapshot?.threadId===threadId && !e.snapshot.readOnly,'桌面释放后恢复输入');
+  await call('turn.send',{threadId,text:'交接后续聊'});
+  const done=await event(s=>s.threadId===threadId && s.latestTurn?.status==='completed'
+    && s.messages.some(m=>m.text==='交接后续聊'),'交接后完成');
+  for (const text of ['手机创建并完成','交接后续聊']) assert.equal(done.snapshot.messages.filter(m=>m.text===text).length,1);
+  await call('thread.unwatch',{threadId});
+  console.log('通过：并发任务期间手机完成、反复打开、另一官方进程接手、释放后原编号续聊一次');
+}
 
 // 模型分两段放行，确保手机确实在执行中收到进度，不能用最终历史代替实时验收。
 export async function checkObserver({executable,home,cwd,request,event,next,host={},modelResponse}) {
