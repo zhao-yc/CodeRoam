@@ -236,7 +236,7 @@ import { failureTimeline, retryTarget, latestFailureTurnId, latestReviewStoppedT
 import { HistoryPage, conversationWithHistory, retainHistoryWindow } from '../../services/history.uts'
 import type { Conversation } from '../../services/bridge.uts'
 import { MessageAnnotation, MessagePresentation, annotationPresentationsForTimeline } from '../../services/annotations.uts'
-import { presentConversationMessages } from '../../services/message-presentations.uts'
+import { presentConversationMessages, presentRealtimeConversation } from '../../services/message-presentations.uts'
 import { FileReport } from '../../services/file-reports.uts'
 import FileChangeSummary from '../../components/file-change-summary/file-change-summary.uvue'
 import FileChangeSheet from '../../components/file-change-sheet/file-change-sheet.uvue'
@@ -438,7 +438,9 @@ const imagesReady = computed((): boolean => pageVisible.value && subscriptionRea
 const showingPreview = computed((): boolean => liveConversation.value == null && previewConversation.value != null)
 const detailSyncing = computed((): boolean => connection.connected && goalHostOnline.value && !subscriptionReady.value && detailError.value.length == 0)
 const syncHint = computed((): string => detailError.value.length > 0 ? '聊天同步失败，可重新同步' : !connection.connected || !goalHostOnline.value ? '连接恢复后同步聊天' : '正在同步聊天')
-const displayConversation = computed(() => conversationWithHistory(liveConversation.value ?? previewConversation.value, historyPage.value))
+// 分页游标和历史缓存始终使用原始消息，展示层才按说话人整理语音转写。
+const mergedConversation = computed(() => conversationWithHistory(liveConversation.value ?? previewConversation.value, historyPage.value))
+const displayConversation = computed(() => presentRealtimeConversation(mergedConversation.value))
 const selectedExecution = computed((): ChatMessage | null => displayConversation.value?.messages.find((message: ChatMessage): boolean => message.id == selectedExecutionId.value && message.role != 'user' && message.role != 'assistant') ?? null)
 const expandedReportIds = ref<string[]>([])
 const timeline = computed((): TimelineEntry[] => failureTimeline(displayConversation.value, reportTimeline(displayConversation.value, expandedReportIds.value)))
@@ -991,7 +993,7 @@ function afterMarkdownLayout() {
 function markdownReading(active: boolean) { if (active) beginTimelineTouch(); else { touchingTimeline = false; rememberReadingPosition() } }
 // 历史只补充正文；响应时合并最新内容，不把请求期间的实时消息覆盖回旧快照。
 function readOlderPage(request: number, preserveFollowing: boolean, remaining: number) {
-  const base = displayConversation.value
+  const base = mergedConversation.value
   if (base == null || !isCurrentPage()) { loadingHistory.value = false; return }
   const followRevision = historyFollowRevision
   const cursor = historyPage.value?.cursor ?? ''
@@ -1000,7 +1002,7 @@ function readOlderPage(request: number, preserveFollowing: boolean, remaining: n
     if (request != historyRequest || !isCurrentPage()) return
     const page = JSON.parse<HistoryPage>(JSON.stringify(result))
     if (page == null || page.messages == null || page.turns == null || (page.hasMore && (page.cursor.length == 0 || page.cursor == cursor))) { historyError.value = '历史游标未推进'; loadingHistory.value = false; return }
-    const current = displayConversation.value ?? base
+    const current = mergedConversation.value ?? base
     const previousEntries = new Set<string>(timeline.value.map((entry: TimelineEntry): string => entry.id))
     beforeMarkdownLayout()
     const merged = conversationWithHistory(current, page)!

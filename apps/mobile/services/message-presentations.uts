@@ -1,6 +1,135 @@
-import type { ChatMessage } from './bridge.uts'
+import type { ChatMessage, Conversation } from './bridge.uts'
 import { MessagePresentation, MessageAttachment, presentAnnotatedMessages, codeRanges, CodeRange } from './annotations.uts'
 import { AttachmentPresentation, parseMessageAttachments } from './message-attachments.uts'
+
+type Speech = { role: string, text: string }
+type RealtimeInput = { tail: boolean, input: string, speech: Speech[] }
+
+// 只解析独占用户消息的完整语音交接包。普通 XML、代码示例及未知格式留给原有展示逻辑。
+function realtimeInput(message: ChatMessage): RealtimeInput | null {
+  if (message.role != 'user' || (message.imageCount ?? 0) > 0 || message.kind == 'submittedMessage') return null
+  if (!/^(?:[ \t]*\r?\n)* {0,3}<realtime_delegation>/.test(message.text)) return null
+  const match = /^<realtime_delegation>\s*(?:<source>(transcript_tail_flush)<\/source>\s*)?<input>([\s\S]*?)<\/input>\s*<transcript_delta>([\s\S]*?)<\/transcript_delta>\s*<\/realtime_delegation>$/.exec(message.text.trim())
+  if (match == null) return null
+  const input = (match[2] ?? '').trim()
+  const tail = (match[1] ?? '') == 'transcript_tail_flush'
+  const delta = (match[3] ?? '').trim()
+  if ((!tail && input.length == 0) || input.includes('</input>') || delta.includes('</transcript_delta>')) return null
+  const speech = [] as Speech[]
+  // 只有行首角色才分段，段内换行和 Markdown 原样保留。
+  if (delta.length > 0) {
+    const ranges = codeRanges(delta)
+    let offset = 0
+    for (const line of delta.split('\n')) {
+      const speaker = /^(user|assistant):[ \t]*/.exec(line)
+      if (speaker != null && !ranges.some((range: CodeRange): boolean => range.start <= offset && offset < range.end)) {
+        speech.push({ role: speaker[1] ?? '', text: line.slice((speaker[0] ?? '').length) })
+      } else if (speech.length > 0) speech[speech.length - 1].text += '\n' + line
+      else return null
+      offset += line.length + 1
+    }
+  }
+  speech.forEach((part: Speech) => { part.text = part.text.trim() })
+  return { tail, input, speech: speech.filter((part: Speech): boolean => part.text.length > 0) }
+}
+
+// 同一条转写里的连续播报合成一个回复，不合并用户主动重复的提问。
+function appendSpeech(messages: ChatMessage[], source: ChatMessage, parts: Speech[], offset: number = 0) {
+  parts.forEach((part: Speech, index: number) => {
+    if (part.role == 'assistant' && index > 0 && parts[index - 1].role == 'assistant') {
+      messages[messages.length - 1].text += '\n\n' + part.text
+      return
+    }
+    messages.push({ id: source.id + ':speech:' + (offset + index), role: part.role, text: part.text, turnId: source.turnId, status: source.status })
+  })
+}
+
+// 页首可能只剩上一轮的工具、摘要和结束包。只有同轮缺少提问时才从转写补回，不改分页游标。
+function restoreSpeechPrompt(messages: ChatMessage[], source: ChatMessage, text: string): number {
+  if (messages.length == 0) return -1
+  const last = messages[messages.length - 1]
+  if (last.role != 'assistant' || !/^\[COMPLETE\](?:\s+|$)/.test(last.text) || (last.imageCount ?? 0) > 0) return -1
+  let start = messages.length - 1
+  while (start > 0 && messages[start - 1].turnId == last.turnId) start--
+  if (start != 0 || messages.some((item: ChatMessage): boolean => item.role == 'user')) return -1
+  messages.unshift({ id: source.id + ':speech:prompt', role: 'user', text, turnId: last.turnId, status: last.status })
+  for (let i = 1; i < messages.length; i++) {
+    const item = messages[i]
+    if (item.role == 'assistant') messages[i] = { ...item, text: item.text.replace(/^\[(STATUS|COMPLETE)\](?:\s+|$)/, '') } as ChatMessage
+  }
+  return messages.length - 1
+}
+
+// 下一次交接或结束回传会重发上次提问，并在其前后补齐助手实际说出的话。
+// 仅在相邻语音提问匹配时替换后台完成摘要，沿用原报告编号、耗时和可展开的执行记录。
+export function presentRealtimeConversation(snapshot: Conversation | null): Conversation | null {
+  if (snapshot == null || !snapshot.messages.some((item: ChatMessage): boolean => item.role == 'user' && item.text.includes('<realtime_delegation>'))) return snapshot
+  const messages = [] as ChatMessage[]
+  let prompt: ChatMessage | null = null
+  let completion = -1
+  for (const message of snapshot.messages) {
+    const packet = realtimeInput(message)
+    if (packet == null) {
+      if (message.role == 'user') {
+        // 语音期间单独粘贴的图片也会启动一轮，保留附件本身及图片读取所需的原始编号。
+        const attachment = prompt != null ? parseMessageAttachments(message.text) : null
+        prompt = attachment != null && attachment.text.trim().length == 0 && (attachment.attachments.length > 0 || (message.imageCount ?? 0) > 0) ? message : null
+        completion = -1
+      }
+      if (prompt != null && message.turnId == prompt.turnId && message.role == 'assistant' && (message.imageCount ?? 0) == 0) {
+        const marker = /^\[(STATUS|COMPLETE)\](?:\s+|$)/.exec(message.text)
+        if (marker != null) {
+          if (marker[1] == 'COMPLETE') completion = messages.length
+          messages.push({ ...message, text: message.text.slice((marker[0] ?? '').length) } as ChatMessage)
+          continue
+        }
+      }
+      messages.push(message)
+      continue
+    }
+    const parts = packet.speech
+    // 最后一个匹配当前输入的 user 是本次提问，不能拿它去抵消上一轮的同名提问。
+    let current = -1
+    if (!packet.tail) {
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i].role == 'user' && parts[i].text == packet.input) { current = i; break }
+      }
+    }
+    const first = parts.findIndex((part: Speech): boolean => part.role == 'user')
+    if (prompt == null && first >= 0 && first != current) {
+      completion = restoreSpeechPrompt(messages, message, parts[first].text)
+      if (completion >= 0) prompt = messages[0]
+    }
+    const echo = first >= 0 && first != current && parts[first].text == prompt?.text
+    if (prompt != null && (echo || (packet.tail && first < 0))) {
+      let end = first + 1
+      while (end < parts.length && parts[end].role == 'assistant') end++
+      const answer = parts.splice(0, end).filter((part: Speech): boolean => part.role == 'assistant').map((part: Speech): string => part.text).join('\n\n')
+      if (answer.length > 0) {
+        if (completion >= 0) messages[completion].text = answer
+        else messages.push({ id: prompt.id + ':speech:reply', role: 'assistant', text: answer, turnId: prompt.turnId, status: prompt.status, phase: 'final_answer' })
+      }
+      current -= end
+    }
+    completion = -1
+    prompt = null
+    if (packet.tail) {
+      // 分页可能只拿到结束包，仍展示其中的对话，不显示交接指令。
+      if (!echo && first > 0 && parts.filter((part: Speech): boolean => part.role == 'user').length == 1) {
+        const question = parts.splice(first, 1)[0]
+        parts.unshift(question)
+      }
+      appendSpeech(messages, message, parts)
+      continue
+    }
+    const before = current < 0 ? parts : parts.slice(0, current)
+    appendSpeech(messages, message, before)
+    prompt = { ...message, text: packet.input } as ChatMessage
+    messages.push(prompt)
+    if (current >= 0 && current + 1 < parts.length) appendSpeech(messages, message, parts.slice(current + 1), current + 1)
+  }
+  return { ...snapshot, messages } as Conversation
+}
 
 // 只转换完整的自动任务协议；代码示例、未知格式及已结束的损坏包装保留原文。
 export function heartbeatMessageText(source: string, role: string, streaming: boolean = false): string {
