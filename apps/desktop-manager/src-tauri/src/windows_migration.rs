@@ -167,10 +167,12 @@ async fn execute(
 }
 
 pub async fn action<T: DeserializeOwned>(request: Value, ui: bool) -> Result<T, &'static str> {
+    // 计时包含 Windows PowerShell 冷启动。旧服务已停用时，完整归属探测仍可能超过 10 秒。
+    // 延长等待仍要求脚本成功退出并返回可核验结果，超时不能按无旧服务处理。
     let out = execute(
         script(request)?,
         ui,
-        Duration::from_secs(if ui { 300 } else { 10 }),
+        Duration::from_secs(if ui { 300 } else { 30 }),
         None,
     )
     .await?;
