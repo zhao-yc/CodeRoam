@@ -235,11 +235,12 @@ function drainThreadQueue() {
   }
 }
 
-export function refreshComputerThreads(hostId: string = '') {
+// 首发确认后允许原实例重新取一次列表，覆盖未启用后台同步的连接。普通切页仍复用订阅。
+export function refreshComputerThreads(hostId: string = '', afterCreation: boolean = false) {
   syncThreadComputers()
   if (!connection.connected) return
   threadList.computers.forEach((entry: ComputerThreads) => {
-    if ((hostId.length == 0 || entry.hostId == hostId) && entry.online && !entry.loading && entry.subscribed != true) {
+    if ((hostId.length == 0 || entry.hostId == hostId) && entry.online && !entry.loading && (entry.subscribed != true || afterCreation && entry.hostId == hostId)) {
       entry.loading = true; entry.error = ''; entry.revision++
       queue.push({ hostId: entry.hostId, configuration: threadList.configuration, revision: entry.revision } as ListQueueEntry)
     }

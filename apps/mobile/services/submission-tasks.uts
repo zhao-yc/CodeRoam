@@ -1,4 +1,5 @@
 import { watch } from 'vue'
+import { observeDirectCommand, reconcileDirectTask, restoreDirectTasks } from './direct-task-progress.uts'
 import { bridge, connection, Computer } from './bridge.uts'
 import { submissionTasks, submissionInstance, supportsSubmissionTasks, acceptSubmissionSnapshot, SubmissionTask, SubmissionSnapshot, InstanceSubmissionTasks, PendingSubmission, AcceptedSubmission } from './submission-task-state.uts'
 import { NewDraft, NewDraftChoices } from './new-conversation.uts'
@@ -20,6 +21,13 @@ function generationFor(hostId: string): string { return connection.computers.fin
 
 // 跨电脑调用固定任务接口，不改变当前聊天与所选电脑。
 export function readSubmissionTasks(hostId: string, params: UTSJSONObject): Promise<UTSJSONObject> { return bridge.requestTaskChannel(hostId, 'tasks.list', params) }
+
+// 原命令的回执由桥接统一核对。直发没有队列控制权，关闭卡片也不会释放业务保护。
+export async function checkDirectReceipt(hostId: string, task: SubmissionTask): Promise<void> {
+  if (task.state != 'unknown' || task.kind == 'newConversation' || submissionInstance(hostId)?.direct?.includes(task) != true) return
+  await bridge.readCommandStatus(hostId, task.id)
+  if (task.state == 'unknown') throw new Error('尚未收到原操作的明确结果，请勿重复提交')
+}
 export async function controlSubmissionTask(hostId: string, id: string, action: string, confirmed: boolean = false, expectedAttempt: number = -1): Promise<void> {
   const params: UTSJSONObject = { taskId: id, action, confirmed }
   // 重试绑定原尝试编号；回执迟到或重复点击不能再次执行下一次尝试。
@@ -34,6 +42,7 @@ export async function refreshSubmissionTasks(hostId: string): Promise<void> {
   const generation = instance.generation
   try {
     const result = await bridge.requestTaskChannel(hostId, 'tasks.watch', {})
+    if (submissionInstance(hostId) != instance) return
     if (!acceptSubmissionSnapshot(hostId, generation, result)) throw new Error('任务列表回执无效，请更新电脑连接服务')
     cleanAcceptedMetadata(hostId, result)
   } catch (reason) { if (submissionInstance(hostId) == instance && instance.generation == generation) { instance.loading = false; instance.error = (reason as Error).message } }
@@ -220,18 +229,24 @@ export async function submitNewConversationTask(draft: NewDraft, mode: string, p
 export function startSubmissionTasks() {
   if (installed) return
   installed = true
+  bridge.observeDirect = observeDirectCommand
+  bridge.observeStatus = reconcileDirectTask
   watch((): string => connection.cacheNamespace, (namespace: string) => {
     submissionTasks.namespace = namespace; submissionTasks.instances = [] as InstanceSubmissionTasks[]; pending.splice(0, pending.length)
     try { const saved = uni.getStorageSync(pendingKey()); if (typeof saved == 'string' && saved.length > 0) { const records = JSON.parse<PendingSubmission[]>(saved) ?? [] as PendingSubmission[]; records.forEach((record: PendingSubmission) => { if (record.id.length >= 16 && record.hostId.length > 0) { if (!record.accepted) record.unknown = true; pending.push(record) } }) } } catch (_) {}
   }, { immediate: true })
-  watch((): string => connection.connected.toString() + ':' + connection.computers.map((computer: Computer): string => computer.id + ':' + computer.online.toString() + ':' + (computer.instanceGeneration ?? '')).join('|'), () => {
+  watch((): string => connection.cacheNamespace + ':' + connection.connected.toString() + ':' + connection.computers.map((computer: Computer): string => computer.id + ':' + computer.online.toString() + ':' + (computer.instanceGeneration ?? '')).join('|'), () => {
     submissionTasks.instances = submissionTasks.instances.filter((item: InstanceSubmissionTasks): boolean => connection.computers.some((computer: Computer): boolean => computer.id == item.hostId))
     if (!connection.connected) return
     connection.computers.forEach((computer: Computer) => {
       if (!computer.online) return
       const previous = submissionInstance(computer.id), generation = computer.instanceGeneration ?? ''
-      if (previous == null) submissionTasks.instances.push({ hostId: computer.id, generation, supported: false, loading: true, error: '', snapshot: null, clockOffset: 0 } as InstanceSubmissionTasks)
-      else if (previous.generation != generation) { previous.generation = generation; previous.snapshot = null; previous.supported = false }
+      if (previous == null || previous.generation != generation) {
+        const instance: InstanceSubmissionTasks = { hostId: computer.id, generation, supported: false, loading: true, error: '', snapshot: null, clockOffset: 0 }
+        restoreDirectTasks(instance)
+        if (previous == null) submissionTasks.instances.push(instance)
+        else submissionTasks.instances.splice(submissionTasks.instances.indexOf(previous), 1, instance)
+      }
       refreshSubmissionTasks(computer.id)
     })
   }, { immediate: true })

@@ -59,7 +59,7 @@
       <liquid-glass-control symbol="plus" :title="props.wide ? '新聊天' : '问问 Codex'" :label="props.wide ? '新聊天' : '问问 Codex，开启新聊天'" :disabled="creatingConversation" @activate="openNewConversation" />
     </view>
     <!-- 任务浮层锚定列表窗格，手机和平板都不占用聊天行的位置。 -->
-    <submission-task-list :host-id="selectedComputerId" :active="pageVisible" :obscured="menuMounted || editingComputer != null" :glass="liquidGlass" :layout-key="props.layoutKey + ':' + props.wide" @open="openSubmittedTask" />
+    <submission-task-list :host-id="selectedComputerId" :active="pageVisible" :obscured="menuMounted || editingComputer != null" :glass="liquidGlass" :layout-key="props.layoutKey + ':' + props.wide" @open="openSubmittedTask" @draft="openSubmittedDraft" />
     </view>
     <view v-if="!liquidGlass && props.wide" class="list-new-button action-frame">
       <composer-plus light /><text class="list-new-button-label">新聊天</text>
@@ -99,7 +99,7 @@ const liquidGlass = useLiquidGlass()
 function deletionTask(hostId: string, threadId: string): DeleteTask | null { return findDeletionTask(hostId, threadId) }
 function deletionLabel(task: DeleteTask): string { return formatDeletionLabel(task) }
 const props = withDefaults(defineProps<{ active: boolean, wide?: boolean, selectedHostId?: string, selectedThreadId?: string, busy?: boolean, layoutKey?: string }>(), { wide: false, selectedHostId: '', selectedThreadId: '', busy: false, layoutKey: '' })
-const emit = defineEmits<{ open: [thread: ComputerThread], create: [hostId: string] }>()
+const emit = defineEmits<{ open: [thread: ComputerThread], create: [hostId: string, projectId?: string] }>()
 const paneShowCallbacks = [] as (() => void)[]
 const paneHideCallbacks = [] as (() => void)[]
 function onPaneShow(callback: () => void) { paneShowCallbacks.push(callback) }
@@ -392,6 +392,11 @@ function openConnection() { if (!creatingConversation.value) uni.navigateTo({ ur
 function onThreadListScroll(event: UniScrollEvent) { if (!restoringThreadScroll) savedThreadScrollTop = event.detail.scrollTop; if (event.detail.scrollTop > 0 && listRowLimit.value >= 0) revealAllThreadRows() }
 // 两种布局共用同一个新建入口，将当前筛选的电脑交给工作区。
 function openNewConversation() { emit('create', selectedComputerId.value) }
+function openSubmittedDraft(hostId: string, projectId: string) { emit('create', hostId, projectId) }
+// 新建面板可以另选电脑，返回列表时让单机筛选跟随实际提交目标；“全部”保持不变。
+function revealSubmission(hostId: string) {
+  if (selectedComputerId.value.length > 0 && selectedComputerId.value != hostId) chooseComputerFilter(hostId)
+}
 // 只有首条消息确认发送成功后才进入现有会话页。
 // 刷新与重连只恢复读取，不自动提交任何会话指令。
 const manualListRefresh = ref('')
@@ -451,7 +456,7 @@ function rememberOpened(key: string) {
   recentThreads.value = rememberRecentThread(recentThreads.value, key, Date.now())
   try { uni.setStorageSync('codex-mobile-list-recent', JSON.stringify(recentThreads.value)) } catch (_) {}
 }
-defineExpose({ handleBack, rememberOpened, showArchiveSuccessNotice, showDeleteSuccessNotice })
+defineExpose({ handleBack, rememberOpened, showArchiveSuccessNotice, showDeleteSuccessNotice, revealSubmission })
 onMounted(() => { if (props.active) paneShowCallbacks.forEach((callback: () => void) => { callback() }) })
 watch((): boolean => props.active, (active: boolean) => { (active ? paneShowCallbacks : paneHideCallbacks).forEach((callback: () => void) => { callback() }) })
 </script>

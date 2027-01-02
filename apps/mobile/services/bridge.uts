@@ -111,7 +111,8 @@ export function applyConversationMessages(base: ChatMessage[], update: Conversat
 type ConversationDelta = { supportsMessageChoices?: boolean, supportsDirectMessageChoices?: boolean, latestTurn?: LatestTurn, supportsReadState?: boolean, supportsTurnRetry?: boolean, supportsQueueEditing?: boolean, supportsThreadMentions?: boolean, supportsMessageQueue?: boolean, queuedMessages?: QueuedMessage[], notificationState?: NotificationSnapshot, pendingPlan?: PendingPlan | null, supportsPlanImplementation?: boolean, supportsFileReports?: boolean, hasUnreadTurn?: boolean, activeFlags?: string[], goal?: ThreadGoal | null, goalRevision?: string, supportsGoals?: boolean, supportsGoalControl?: boolean, supportsComposerPrediction?: boolean, predictionTurnId?: string, executionSettings?: ExecutionSettings | null, supportsPlanReset?: boolean, supportsPermissionSettings?: boolean, permissionSettings?: PermissionState, supportsExecutionSettings?: boolean, supportsAttachments?: boolean, threadId: string, title: string, cwd: string, status: string, activeTurnId: string, activity?: string, turns?: ConversationTurn[], approvals: Approval[], questionGroups: QuestionGroup[], updatedAt: number, order: string[], upserts: ChatMessage[], appends: TextAppend[], readOnly?: boolean, supportsImages?: boolean, supportsHistoryPages?: boolean }
 type ConnectionConfig = { relayUrl: string, token: string, hostId: string, cacheNamespace?: string }
 type SessionTicket = { ticket: string }
-type PendingReply = { resolve: (value: UTSJSONObject) => void, reject: (reason: Error) => void, timer: number, write: boolean, hostId: string, threadId: string, method?: string, interaction?: boolean }
+type DirectReceipt = (state: string, result: UTSJSONObject | null, message: string) => void
+type PendingReply = { resolve: (value: UTSJSONObject) => void, reject: (reason: Error) => void, timer: number, write: boolean, hostId: string, threadId: string, method?: string, interaction?: boolean, progress?: DirectReceipt | null, lookupId?: string }
 
 function replyError(message: string, unknown: boolean): Error {
   const error = new Error(message)
@@ -133,6 +134,8 @@ export const connection = reactive<ConnectionState>({
 
 // 所有页面共用一个 SocketTask，防止全局 WebSocket 回调相互覆盖。
 class MobileBridge {
+  observeDirect: ((hostId: string, id: string, threadId: string, method: string, action: string, title: string) => DirectReceipt | null) | null = null
+  observeStatus: ((hostId: string, id: string, status: UTSJSONObject) => void) | null = null
   config: ConnectionConfig | null = null
   socket: SocketTask | null = null
   pending = new Map<string, PendingReply>()
@@ -427,6 +430,7 @@ class MobileBridge {
   rejectPending() {
     this.pending.forEach((entry: PendingReply, id: string) => {
       clearTimeout(entry.timer)
+      entry.progress?.('unknown', null, '')
       if (entry.write && entry.method != 'thread.delete' && entry.method != 'turn.retry' && !(entry.method ?? '').startsWith('thread.draft.')) this.clearCommand(id, entry.hostId)
       entry.reject(replyError(entry.method == 'turn.retry' ? '重试结果需要核对，请勿重复提交' : entry.method == 'thread.delete' ? '永久删除结果需要核对，恢复连接后请核对原操作，勿重复提交' : entry.write ? '连接已中断，恢复后请查看聊天，按需重新发送' : '连接已中断', entry.interaction == true))
     })
@@ -561,6 +565,7 @@ class MobileBridge {
       clearTimeout(entry.timer); this.pending.delete(id)
       const error = envelope['error'] as UTSJSONObject | null
       if (error != null) {
+        entry.progress?.(error.getBoolean('outcomeUnknown') == true ? 'unknown' : 'failed', null, error.getString('message') ?? '')
         // 首屏到达后会话仍可能被移除，明确不存在时立即释放当前正文。
         if (entry.method == 'thread.watch' && error.getString('code') == 'THREAD_NOT_FOUND') this.invalidateRemovedConversation(entry.hostId, entry.threadId)
         // 电脑明确拒绝授权时立即移出名单，等后续权威清单重新确认。
@@ -576,12 +581,14 @@ class MobileBridge {
         entry.reject(replyError(entry.method == 'turn.retry' && error.getBoolean('outcomeUnknown') == true ? '重试结果需要核对，请勿重复提交' : entry.method == 'thread.delete' && error.getBoolean('outcomeUnknown') == true ? '永久删除结果需要核对，请核对原操作，勿重复提交' : error.getBoolean('outcomeUnknown') == true ? '未收到明确结果，请查看聊天，按需重新操作' : error.getString('message') ?? '操作失败', entry.interaction == true && error.getBoolean('outcomeUnknown') == true))
       } else {
         const result = envelope['result'] as UTSJSONObject
+        if (entry.method == 'command.status' && result != null) this.observeStatus?.(entry.hostId, entry.lookupId ?? '', result)
         if (entry.method == 'thread.delete') {
           let valid = false
           try { const ids = JSON.parse<string[]>(JSON.stringify(result?.['deletedThreadIds'])) ?? [] as string[]; valid = result?.getBoolean('deleted') == true && result?.getString('threadId') == entry.threadId && ids.indexOf(entry.threadId) >= 0 } catch (_) {}
-          if (!valid) { entry.reject(new Error('永久删除回执需要核对，请勿重复提交')); return }
+          if (!valid) { entry.progress?.('unknown', null, ''); entry.reject(new Error('永久删除回执需要核对，请勿重复提交')); return }
         }
-        if (entry.method == 'turn.retry' && (result?.getBoolean('ok') != true || result?.getString('threadId') != entry.threadId)) { entry.reject(new Error('重试回执需要核对，请勿重复提交')); return }
+        if (entry.method == 'turn.retry' && (result?.getBoolean('ok') != true || result?.getString('threadId') != entry.threadId)) { entry.progress?.('unknown', null, ''); entry.reject(new Error('重试回执需要核对，请勿重复提交')); return }
+        entry.progress?.('succeeded', result, '')
         // 删除由应用级任务在缓存和草稿清理完成后释放保护。
         if (entry.write && entry.method != 'thread.delete') this.clearCommand(id, entry.hostId); entry.resolve(result)
       }
@@ -714,6 +721,7 @@ class MobileBridge {
       if (!connection.connected || socket == null) { reject(new Error('尚未连接电脑')); return }
       const id = commandId.length > 0 ? commandId : Date.now().toString() + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2)
       const timer = setTimeout(() => {
+        this.pending.get(id)?.progress?.('unknown', null, '')
         this.pending.delete(id)
         if (write && method != 'thread.delete' && method != 'turn.retry' && !method.startsWith('thread.draft.')) this.clearCommand(id, hostId)
         reject(replyError(method == 'turn.retry' ? '重试结果需要核对，请勿重复提交' : method == 'thread.delete' ? '永久删除结果需要核对，请核对原操作，勿重复提交' : write ? '操作响应超时，请查看聊天，按需重新操作' : '读取超时，请重试', interaction))
@@ -722,7 +730,12 @@ class MobileBridge {
         try { this.rememberCommand(id, hostId, threadId, method) }
         catch (_) { clearTimeout(timer); reject(new Error(method == 'thread.delete' ? '无法保存删除核对信息，请检查本地存储后重试' : '操作正在提交，请稍后再试')); return }
       }
-      this.pending.set(id, { resolve, reject, timer, write, hostId, threadId, method, interaction })
+      // 新聊天各步骤由首发流程合并成一条记录，普通直发随原请求编号结算。
+      const title = connection.hostId == hostId && connection.snapshot?.threadId == threadId ? connection.snapshot?.title ?? '' : ''
+      const action = typeof params['queueAction'] == 'string' ? params['queueAction'] as string : ''
+      const progress = write && expectedGeneration.length == 0 ? this.observeDirect?.(hostId, id, threadId, method, action, title) ?? null : null
+      const lookupId = method == 'command.status' ? params['commandId'] as string : ''
+      this.pending.set(id, { resolve, reject, timer, write, hostId, threadId, method, interaction, progress, lookupId })
       // 原实例代次和首次发送条件由电脑端复核，中转转发不能替换手机确认的值。
       const envelope: UTSJSONObject = { v: 1, type: 'request', requestId: id, hostId, method, params }
       if (expectedGeneration.length > 0) envelope['expectedGeneration'] = expectedGeneration
@@ -730,6 +743,7 @@ class MobileBridge {
       socket.send({ data: JSON.stringify(envelope), fail: (_) => {
         const entry = this.pending.get(id)
         if (entry == null) return
+        entry.progress?.('unknown', null, '')
         clearTimeout(entry.timer); this.pending.delete(id)
         if (write && method != 'thread.delete' && method != 'turn.retry' && !method.startsWith('thread.draft.')) this.clearCommand(id, hostId)
         reject(replyError(method == 'turn.retry' ? '重试结果需要核对，请勿重复提交' : method == 'thread.delete' ? '永久删除结果需要核对，恢复连接后请核对原操作' : write ? '未收到发送结果，请查看聊天，按需重新发送' : '发送失败，请重新连接', interaction))

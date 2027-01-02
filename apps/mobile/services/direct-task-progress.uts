@@ -1,0 +1,145 @@
+import { submissionTasks, submissionInstance, InstanceSubmissionTasks, SubmissionTask, SubmissionStep } from './submission-task-state.uts'
+
+// 直发记录只跟随已有的请求。不能据此声明队列能力，否则写请求会改走 tasks.submit。
+function directTitle(method: string): string {
+  if (method == 'thread.create') return '新建聊天'
+  if (method == 'turn.send') return '发送消息'
+  if (method == 'turn.steer') return '追加消息'
+  if (method == 'turn.retry') return '重试回合'
+  if (method == 'turn.stop') return '停止任务'
+  if (method == 'approval.reply') return '提交审批'
+  if (method == 'question.reply') return '提交回答'
+  if (method == 'thread.delete') return '永久删除聊天'
+  if (method == 'thread.archive') return '归档聊天'
+  if (method == 'thread.permissions.update') return '更新权限'
+  if (method == 'thread.settings.update') return '更新执行设置'
+  if (method == 'thread.goal.update') return '更新目标'
+  return ''
+}
+
+function directKey(hostId: string): string {
+  return 'coderoam-direct-tasks-v1-' + JSON.stringify([submissionTasks.namespace, hostId])
+}
+
+// 仅保存展示编号和状态。正文、标题、附件、错误原文和完整回执均不进入这份记录。
+type DirectRecord = { id: string, position: number, method: string, action?: string, threadId: string, projectId: string, state: string, createdAt: number, completedAt: number, dismissed: boolean, queued: boolean }
+function directRow(record: DirectRecord): SubmissionTask {
+  const action = record.method == 'turn.send' ? record.action ?? '' : ''
+  const title = action == 'edit' ? '取回排队消息' : action == 'cancel' ? '取消排队消息' : action == 'steer' ? '追加排队消息' : directTitle(record.method)
+  const error = record.state == 'unknown' ? '结果待核对，请勿重复提交' : record.state == 'failed' ? '提交失败' : ''
+  return { direct: true, id: record.id, position: record.position, method: record.method, kind: record.method == 'thread.create' ? 'newConversation' : 'command',
+    title, queueAction: action, threadId: record.threadId, projectId: record.projectId, state: record.state, error,
+    stage: record.queued ? '已加入消息队列' : record.state == 'running' ? '正在' + title : '',
+    createdAt: record.createdAt, startedAt: record.createdAt, completedAt: record.completedAt, updatedAt: Math.max(record.createdAt, record.completedAt),
+    dismissed: record.dismissed, steps: [] as SubmissionStep[] } as SubmissionTask
+}
+
+function retainDirect(task: SubmissionTask): boolean {
+  return task.completedAt == 0 || task.completedAt > Date.now() - 30 * 86400000
+}
+
+function saveDirect(instance: InstanceSubmissionTasks) {
+  if (instance.direct == null || submissionTasks.namespace.length == 0) return
+  try {
+    const records = instance.direct!.map((task: SubmissionTask): DirectRecord => ({
+      id: task.id, position: task.position, method: task.method, action: task.queueAction, threadId: task.threadId, projectId: task.projectId,
+      state: task.state, createdAt: task.createdAt, completedAt: task.completedAt, dismissed: task.dismissed, queued: task.stage == '已加入消息队列'
+    }))
+    uni.setStorageSync(directKey(instance.hostId), JSON.stringify(records))
+  } catch (_) { /* 展示缓存写入失败不影响原命令和业务回执。 */ }
+}
+
+// 页面重载时原请求已经不在本页，不能一直显示执行中，也不能补发。
+export function restoreDirectTasks(instance: InstanceSubmissionTasks) {
+  instance.direct = [] as SubmissionTask[]
+  if (submissionTasks.namespace.length == 0) return
+  try {
+    const raw = uni.getStorageSync(directKey(instance.hostId))
+    if (typeof raw != 'string' || raw.length == 0) return
+    const saved = JSON.parse<DirectRecord[]>(raw)
+    if (saved == null || !Array.isArray(saved)) return
+    for (const item of saved) {
+      if (item == null || directTitle(item.method).length == 0 || !/^[a-zA-Z0-9-]{16,160}$/.test(item.id) ||
+        typeof item.threadId != 'string' || typeof item.projectId != 'string' || !Number.isFinite(item.position) ||
+        !Number.isFinite(item.createdAt) || !Number.isFinite(item.completedAt) || !['running','unknown','failed','succeeded'].includes(item.state)) continue
+      if (item.state == 'running') item.state = 'unknown'
+      const task = directRow(item)
+      if (retainDirect(task)) instance.direct!.push(task)
+    }
+  } catch (_) { /* 损坏的历史不改变真实提交保护。 */ }
+}
+
+export function beginDirectTask(hostId: string, id: string, threadId: string, method: string, projectId: string = '', action: string = ''): SubmissionTask | null {
+  const instance = submissionInstance(hostId)
+  if (instance == null || directTitle(method).length == 0) return null
+  const now = Date.now()
+  const previous = instance.direct ?? [] as SubmissionTask[]
+  const row = directRow({ id, position: previous.length == 0 ? 1 : previous[0].position + 1, method, threadId, projectId, action,
+    state: 'running', createdAt: now, completedAt: 0, dismissed: false, queued: false } as DirectRecord)
+  // 再次提交同一草稿时收起旧失败提示，历史仍保留原尝试。
+  let ended = 0
+  instance.direct = [row].concat(previous.filter((task: SubmissionTask): boolean => {
+    if (task.id == id) return false
+    if (method == 'thread.create' && task.method == method && task.state == 'failed' && task.projectId == projectId) task.dismissed = true
+    if (task.completedAt == 0) return true
+    if (!retainDirect(task)) return false
+    ended++
+    return ended < 1000
+  }))
+  saveDirect(instance)
+  return instance.direct![0]
+}
+
+// 通过响应式对象身份核对归属，切换配对、移除实例或换代后旧回调不能修改新记录。
+export function finishDirectTask(hostId: string, task: SubmissionTask | null, state: string, message: string = '', queued: boolean = false) {
+  const instance = submissionInstance(hostId)
+  if (task == null || instance == null || instance.direct?.includes(task) != true || !['running', 'unknown'].includes(task.state)) return
+  task.state = state
+  task.updatedAt = Date.now()
+  task.completedAt = state == 'unknown' ? 0 : task.updatedAt
+  task.stage = queued ? '已加入消息队列' : ''
+  task.error = state == 'unknown' ? '结果待核对，请勿重复提交' : state == 'failed' ? (message.length > 0 ? message : '提交失败') : ''
+  saveDirect(instance)
+}
+
+export function dismissDirectTask(hostId: string, task: SubmissionTask) {
+  const instance = submissionInstance(hostId)
+  if (instance == null || instance.direct?.includes(task) != true || !['failed', 'unknown'].includes(task.state)) return
+  task.dismissed = true
+  saveDirect(instance)
+}
+
+// 写回执与只读核对使用相同的成功标准。排队确认只说明消息已进入待发队列。
+function validDirectResult(task: SubmissionTask, result: UTSJSONObject | null): boolean {
+  if (result == null || result['threadId'] != null && result['threadId'] != task.threadId ||
+    result['commandId'] != null && result['commandId'] != task.id) return false
+  if (task.method == 'thread.delete') {
+    const ids = result['deletedThreadIds'] as string[] | null
+    return result['threadId'] == task.threadId && result['deleted'] == true && ids != null && Array.isArray(ids) && ids.includes(task.threadId)
+  }
+  if (task.method == 'thread.archive') return result['threadId'] == task.threadId && result['archived'] == true
+  if (task.method == 'thread.goal.update') return typeof result['goalRevision'] == 'string'
+  if (task.method == 'turn.send' && task.queueAction == 'edit') return result['edited'] == true && result['draft'] != null
+  if (task.method == 'turn.send' || task.method == 'turn.steer') return result['ok'] == true && result['commandId'] == task.id
+  return result['ok'] == true
+}
+
+export function observeDirectCommand(hostId: string, id: string, threadId: string, method: string, action: string, title: string): ((state: string, result: UTSJSONObject | null, message: string) => void) | null {
+  if (threadId.length == 0) return null
+  const task = beginDirectTask(hostId, id, threadId, method, '', action)
+  if (task == null) return null
+  task.threadTitle = title
+  return (state: string, result: UTSJSONObject | null, message: string) => {
+    const outcome = state == 'succeeded' && !validDirectResult(task, result) ? 'unknown' : state
+    finishDirectTask(hostId, task, outcome, message, outcome == 'succeeded' && result?.['queued'] == true)
+  }
+}
+
+export function reconcileDirectTask(hostId: string, id: string, status: UTSJSONObject) {
+  const task = submissionInstance(hostId)?.direct?.find((item: SubmissionTask): boolean => item.id == id && item.state == 'unknown')
+  if (task == null || task.kind == 'newConversation' || status['state'] != 'done') return
+  const error = status['error'] as UTSJSONObject | null
+  const result = status['result'] as UTSJSONObject | null
+  if (error != null && error['outcomeUnknown'] == false) finishDirectTask(hostId, task, 'failed', error.getString('message') ?? '')
+  if (error == null && validDirectResult(task, result)) finishDirectTask(hostId, task, 'succeeded', '', result?.['queued'] == true)
+}

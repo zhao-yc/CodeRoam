@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import { Journal } from '../apps/bridge/journal.mjs';
 import { BridgeError } from '../packages/protocol/contracts.mjs';
 
-const source = stripTypeScriptTypes(['thread-mentions', 'direct-new-conversation'].map(name => fs.readFileSync('apps/mobile/services/' + name + '.uts', 'utf8')).join('\n')
+const source = stripTypeScriptTypes(['submission-task-state', 'direct-task-progress', 'thread-mentions', 'direct-new-conversation'].map(name => fs.readFileSync('apps/mobile/services/' + name + '.uts', 'utf8')).join('\n')
   .replace(/^import .*\r?\n/gm, '').replace(/\bexport /g, ''), { mode: 'transform' });
 const cwd = '/example/project';
 const threadId = '00000000-0000-4000-8000-000000000001';
@@ -70,13 +70,38 @@ function fixture(t) {
       storage.set(key, value);
     } };
     const context = vm.createContext({ connection, bridge, uni, reactive: value => value, FILE_CHUNK_BYTES: 3, readFileBase64: async () => 'YWJj' });
-    vm.runInContext(source + '\nglobalThis.subject={sendDirectNewConversation,checkDirectNewConversation,directNewConversationState,acknowledgeDirectNewConversation};', context);
+    vm.runInContext(source + '\nglobalThis.subject={sendDirectNewConversation,checkDirectNewConversation,directNewConversationState,acknowledgeDirectNewConversation,submissionTasks,restoreDirectTasks};', context);
     const draft = { hostId: connection.hostId, cacheNamespace: connection.cacheNamespace, projectId: 'project-a', input: { text, images: [], files: [] }, plugins: [], threadMentions: [], threadMentionRevision: 0, choices: {} };
     const subject = context.subject;
     return { ...subject, connection, draft, state: subject.directNewConversationState(draft), send: () => subject.sendDirectNewConversation(draft, () => {}), check: () => subject.checkDirectNewConversation(draft) };
   };
   return { ...make(), make, journal, storage, desktop, calls };
 }
+
+test('首发浮窗合并真实阶段，失败后手动重试不重建聊天，记录不含正文', async t => {
+  const f = fixture(t);
+  const instance = { hostId: f.draft.hostId, generation: 'gen-a', supported: false };
+  f.submissionTasks.namespace = f.draft.cacheNamespace;
+  f.submissionTasks.instances.push(instance);
+  f.restoreDirectTasks(instance);
+  f.desktop.hooks.set('turn.send', () => { throw new BridgeError('TURN_REJECTED', '合成拒绝'); });
+  const stages=[];
+  await assert.rejects(f.sendDirectNewConversation(f.draft, label => {
+    assert.equal(instance.direct.length, 1);
+    assert.equal(instance.direct[0].state, 'running');
+    assert.equal(instance.direct[0].stage, label);
+    stages.push(label);
+  }), /合成拒绝/);
+  assert.equal(stages.length, 5);
+  assert.equal(instance.direct[0].state, 'failed');
+  f.desktop.hooks.delete('turn.send');
+  assert.equal(await f.send(), threadId);
+  assert.equal(f.calls.filter(call => call.method === 'thread.create').length, 1);
+  f.restoreDirectTasks(instance);
+  assert.deepEqual(plain(instance.direct.map(task => [task.state, task.dismissed])), [['succeeded', false], ['failed', true]]);
+  assert.equal(instance.direct[0].threadId, threadId);
+  assert.ok([...f.storage.values()].every(value => !value.includes(text) && !value.includes('合成拒绝')));
+});
 
 test('单开旧路径按原桌面设置、权限、附件与插件发送一次', async t => {
   const f = fixture(t);

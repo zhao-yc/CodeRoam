@@ -21,6 +21,15 @@ function fixture(count=2){
  return {...context.subject,connection,requests,liveThreadLists,restores,writes,push:()=>watchers.forEach(callback=>callback())};
 }
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
+test('直发首条消息成功后仅刷新目标实例一次，不依赖后台推送',async()=>{
+ const f=fixture(2);f.refreshComputerThreads();
+ for(const item of f.requests)item.resolve({threads:[]});await settle();
+ f.refreshComputerThreads('pc1',true);f.refreshComputerThreads('pc1',true);
+ assert.deepEqual(f.requests.map(item=>item.hostId),['pc0','pc1','pc1']);
+ f.requests[2].resolve({threads:[row('new','新建聊天',1)]});await settle();
+ assert.equal(f.visibleComputerThreads('pc1','')[0].id,'new');
+ assert.equal(f.connection.hostId,'pc0');
+});
 const row=(id,title,updatedAt)=>({id,title,cwd:'E:/git/项目',updatedAt,status:'idle'});
 
 test('全部列表最多同时读取四台电脑，同一电脑在途请求不重复，切换筛选不改变执行电脑',async()=>{

@@ -1,4 +1,6 @@
 import { reactive } from 'vue'
+import { beginDirectTask, finishDirectTask } from './direct-task-progress.uts'
+import { submissionInstance, SubmissionTask } from './submission-task-state.uts'
 import { bridge, connection } from './bridge.uts'
 import type { Computer } from './bridge.uts'
 import type { DraftFile, DraftImage } from './composer.uts'
@@ -191,8 +193,13 @@ export async function checkDirectNewConversation(draft: NewDraft): Promise<strin
   if (state.completedThreadId.length > 0) { consumeDirectSubmission(draft, state); return state.completedThreadId }
   if (state.pendingCommandId.length == 0) return ''
   state.busy = true; state.error = ''
+  const record = submissionInstance(target.hostId)?.direct?.find((task: SubmissionTask): boolean => task.kind == 'newConversation' && task.projectId == draft.projectId && task.state == 'unknown')
   try {
     await reconcileDirectStep(target, state, draft)
+    if (record != null && !state.outcomeUnknown) {
+      record.threadId = state.threadId
+      finishDirectTask(target.hostId, record, state.completedThreadId.length > 0 ? 'succeeded' : 'failed', '首条消息未发出，请检查草稿后再发送')
+    }
     if (state.completedThreadId.length > 0) consumeDirectSubmission(draft, state)
     assertDirectTarget(target)
     return state.completedThreadId
@@ -290,7 +297,7 @@ async function uploadDirectFile(target: DirectTarget, state: DirectNewConversati
 }
 
 // 单实例普通启动：先建空会话，再由原桌面接管并发送。未知步骤只核对，禁止自动重放。
-export async function sendDirectNewConversation(draft: NewDraft, progress: (message: string) => void, mode: string = 'desktopIpc'): Promise<string> {
+export async function sendDirectNewConversation(draft: NewDraft, report: (message: string) => void, mode: string = 'desktopIpc'): Promise<string> {
   const state = directNewConversationState(draft)
   if (state.busy) throw new Error('正在提交，请勿重复发送')
   const target = directTarget(draft)
@@ -307,6 +314,13 @@ export async function sendDirectNewConversation(draft: NewDraft, progress: (mess
   if (submission.images.length + submission.files.length > 3) throw new Error('每次最多添加3个附件')
   if (submission.choices.permissionMode == 'full-access' && submission.choices.confirmedFullAccess != true) throw new Error('请先确认电脑完整访问权限')
   state.busy = true; state.error = ''
+  // 复用草稿原来的核对点，创建、设置和首发只有一个浮窗条目。
+  const taskId = Date.now().toString() + '-' + Math.random().toString(36).slice(2)
+  const task = beginDirectTask(target.hostId, taskId, state.threadId, 'thread.create', draft.projectId)
+  const progress = (message: string): void => {
+    if (task != null) { task.stage = message; task.threadId = state.threadId }
+    report(message)
+  }
   try {
     const project = await directProject(draft, target, submission.threadMentionIds.length > 0, mode)
     if (state.threadId.length == 0) {
@@ -348,8 +362,13 @@ export async function sendDirectNewConversation(draft: NewDraft, progress: (mess
       saveDirectCheckpoint(state, threadId, '', '', threadId)
     }
     consumeDirectSubmission(draft, state)
+    finishDirectTask(target.hostId, task, 'succeeded')
     assertDirectTarget(target)
     return threadId
-  } catch (reason) { state.error = (reason as Error).message; throw reason }
+  } catch (reason) {
+    state.error = (reason as Error).message
+    finishDirectTask(target.hostId, task, state.outcomeUnknown ? 'unknown' : 'failed', state.error)
+    throw reason
+  }
   finally { state.busy = false }
 }

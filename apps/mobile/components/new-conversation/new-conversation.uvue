@@ -84,11 +84,12 @@ import { validateFile } from '../../services/files.uts'
 import { supportsSubmissionTasks } from '../../services/submission-task-state.uts'
 import { submitNewConversationTask } from '../../services/submission-tasks.uts'
 
-const props = withDefaults(defineProps<{ expanded?: boolean, paneWidth?: number, paneLeft?: number }>(), { expanded: false, paneWidth: 0, paneLeft: 0 })
-const emit = defineEmits<{ expand: [], busy: [value: boolean], created: [threadId: string], queued: [], dismiss: [] }>()
+const props = withDefaults(defineProps<{ expanded?: boolean, paneWidth?: number, paneLeft?: number, draftHost?: string, draftProject?: string }>(), { expanded: false, paneWidth: 0, paneLeft: 0, draftHost: '', draftProject: '' })
+const emit = defineEmits<{ expand: [], busy: [value: boolean], created: [threadId: string], queued: [], submitting: [], submitted: [threadId: string], dismiss: [] }>()
 // 输入测量和粘贴按面板实例隔离，标识不包含电脑或聊天信息。
 const composerInstanceId = 'composer-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
 const projectId = ref(''), projects = ref<NewProject[]>([])
+let requestedDraft = ''
 const newConversationMode = ref('')
 const supportsDirectMentions = ref(false)
 const supportsDirectChoices = ref(false)
@@ -208,7 +209,8 @@ async function followPromotion() {
 function deliverDirectConversation(target: NewDraft, revision: number, threadId: string) {
   if (threadId.length == 0 || !alive || !props.expanded || draft.value != target || connection.configurationRevision != revision) return
   uni.hideKeyboard()
-  emit('created', threadId)
+  if (newConversationMode.value == 'cliDirect') emit('submitted', threadId)
+  else emit('created', threadId)
   acknowledgeDirectNewConversation(target, threadId)
 }
 
@@ -300,13 +302,16 @@ async function loadProjects() {
     projects.value = newConversationProjects(result, mode)
     let remembered = ''
     try { const value = uni.getStorageSync('codex-mobile-new-project-' + hostId); if (typeof value == 'string') remembered = value } catch (_) {}
-    const candidate = projectId.value.length > 0 ? projectId.value : remembered.length > 0 ? remembered : result.getString('selectedProjectId') ?? ''
+    const restored = props.draftHost == hostId ? requestedDraft : ''
+    requestedDraft = ''
+    const candidate = restored.length > 0 ? restored : projectId.value.length > 0 ? projectId.value : remembered.length > 0 ? remembered : result.getString('selectedProjectId') ?? ''
     // 最后一个项目被移除后，唯一可用的「不使用项目」仍能接收原输入。
     const selected = projects.value.some((project: NewProject): boolean => project.id == candidate) ? candidate :
-      projects.value.length == 1 && projects.value[0].projectless == true ? projects.value[0].id : ''
+      restored.length == 0 && projects.value.length == 1 && projects.value[0].projectless == true ? projects.value[0].id : ''
     if (selected != projectId.value) { closeNativeDraft(hostId, projectId.value); projectSettings.value = null }
     projectId.value = selected
     if (projectId.value.length > 0) { assignUnselectedDraft(hostId, projectId.value); loadSettings() }
+    else if (restored.length > 0) error.value = '原项目已不可用，请核对后重新选择'
     else if (projects.value.length == 0) error.value = '请先在电脑端添加项目'
   }, (reason: Error) => { if (current()) { projectsLoading.value = false; newConversationMode.value = ''; error.value = reason.message + '，请确认电脑连接服务已更新' } })
 }
@@ -481,6 +486,7 @@ async function send() {
       await submitNewConversationTask(target, mode, updateProgress, settings.value)
       if (alive && props.expanded && draft.value == target && revision == connection.configurationRevision) { busy.value = false; emit('busy', false); uni.hideKeyboard(); emit('queued') }
     } else if (mode == 'desktopIpc' || mode == 'cliDirect') {
+      if (mode == 'cliDirect') emit('submitting')
       const id = await sendDirectNewConversation(target, updateProgress, mode)
       deliverDirectConversation(target, revision, id)
     } else {
@@ -501,6 +507,7 @@ function settleEditorLayout() {
 
 // 收起只取消原生订阅；旧聚焦、读取和动画回调失效，电脑草稿和手机输入保留。
 function syncEditorVisibility(expanded: boolean) {
+  requestedDraft = expanded ? props.draftProject : ''
   const revision = ++editorRevision
   clearTimeout(editorLayoutTimer); focused.value = false; closeMenus()
   if (!expanded) { reloading.value = false; closeNativeDraft(connection.hostId, projectId.value); projectRequest++; settingsRequest++; projectsLoading.value = false; settingsLoading.value = false; keyboardInset.value = 0; return }

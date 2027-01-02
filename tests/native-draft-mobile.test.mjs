@@ -97,7 +97,7 @@ function fixture({ component = false, storage = new Map(), taskQueue = false } =
     selectComputer(id) { connection.hostId = id; },
   };
   const props = { expanded: false };
-  const context = vm.createContext({ supportsSubmissionTasks: () => taskQueue, submitNewConversationTask: async (draft, mode, _progress, execution) => { calls.push({ method: 'tasks.submit', write: true, params: { mode, choices: plain(draft.choices), execution: plain(execution), text: draft.input.text } }); return 'synthetic-task'; }, bridge, connection, reactive: value => value, ref: value => ({ value }),
+  const context = vm.createContext({ submissionInstance: () => null, supportsSubmissionTasks: () => taskQueue, submitNewConversationTask: async (draft, mode, _progress, execution) => { calls.push({ method: 'tasks.submit', write: true, params: { mode, choices: plain(draft.choices), execution: plain(execution), text: draft.input.text } }); return 'synthetic-task'; }, bridge, connection, reactive: value => value, ref: value => ({ value }),
     computed: run => ({ get value() { return run(); } }),
     watch: (get, run, options) => { watches.push({ get, run }); if (options?.immediate) run(get()); },
     nextTick: run => Promise.resolve().then(run), onMounted() {}, onUnmounted: run => unmounts.push(run),
@@ -108,7 +108,7 @@ function fixture({ component = false, storage = new Map(), taskQueue = false } =
   });
   installPermissionPreferences(context);
   let source = ['apps/mobile/services/composer.uts', 'apps/mobile/services/native-draft.uts', 'apps/mobile/services/new-conversation.uts', 'apps/mobile/services/execution-settings.uts'].map(read).join('\n');
-  if (component) source += '\n' + read('apps/mobile/services/thread-mentions.uts') + '\n' + read('apps/mobile/services/direct-new-conversation.uts') + '\n' + read('apps/mobile/components/new-conversation/new-conversation.uvue').match(/<script setup lang="uts">([\s\S]*?)<\/script>/)[1];
+  if (component) source += '\n' + read('apps/mobile/services/direct-task-progress.uts') + '\n' + read('apps/mobile/services/thread-mentions.uts') + '\n' + read('apps/mobile/services/direct-new-conversation.uts') + '\n' + read('apps/mobile/components/new-conversation/new-conversation.uvue').match(/<script setup lang="uts">([\s\S]*?)<\/script>/)[1];
   const names = 'nativeDraftState,watchNativeDraft,closeNativeDraft,applyNativeDraftSnapshot,readNativeDraft,updateNativeDraft,sendNativeDraft,checkNativeDraftCommand,newDraft,assignUnselectedDraft,sendNewConversation,openPromotedConversation,readDraft,readDraftImages,readDraftFiles,readDraftPlugins';
   vm.runInContext(compile(source) + '\nglobalThis.subject={' + names + (component ? ',syncEditorVisibility,loadProjects,loadSettings,chooseProject,selectSetting,selectPermission,composerAction,followPromotion,checkDraftOutcome,openCompletedConversation,send,projectId,draft,native,direct,settings,canSend,focused,error,newConversationMode,mentionsAvailable,mentionOpen,updateText,selectThreadMentions' : '') + '};', context);
   state = context.subject;
@@ -631,6 +631,7 @@ test('CLI 独立新建沿用实例守卫，选择计划模式时仅更新本聊�
   f.draft.value.choices.mode = 'plan';
   await f.send();
   assert.deepEqual(f.calls.filter(call => call.write).map(call => call.method), ['thread.create', 'thread.settings.update', 'turn.send']);
+  assert.deepEqual(f.emitted.filter(([name]) => ['submitting','submitted','created'].includes(name)), [['submitting'],['submitted',directThreadId]]);
   assert.equal(f.calls.some(call => call.method.startsWith('thread.draft.')), false);
 });
 

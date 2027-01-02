@@ -18,6 +18,7 @@ function fixture(read = async () => ({ tasks: [], getNumber: () => 0 }), tick = 
     onBackPress: callback => { back = callback; }, onResize: callback => { resize = callback; },
     uni: { hideKeyboard: () => {}, getWindowInfo: () => ({ windowHeight: 640 }) },
     connection: { connected: false, computers: [], cacheNamespace: 'synthetic' },
+    submissionInstance: () => ({ supported: true }), submissionTasks: { instances: [] },
     bridge: { resume: () => calls.push('恢复连接') },
     readSubmissionTasks: async (id, params) => { calls.push(id); return read(id, params); },
     submissionHistoryOrder: () => 0,

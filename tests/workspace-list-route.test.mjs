@@ -2,6 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {workspaceFixture} from './helpers/workspace-fixture.mjs';
 
+test('首发期间窄屏显示列表但仍保护原草稿，失败返回编辑器，成功才释放订阅', async () => {
+  const f = workspaceFixture({props:{windowWidth:390}});
+  const refresh = [];
+  f.listPane.value.revealSubmission = host => assert.equal(host, 'host');
+  f.context.refreshComputerThreads = (...args) => refresh.push(args);
+  await f.openNewConversation('host');
+  f.context.onNewConversationBusy(true); f.context.showSubmission();
+  assert.equal(f.creating.value, true);
+  f.closeNewConversation(); assert.equal(f.mode.value, 'new');
+  f.context.onNewConversationBusy(false);
+  assert.equal(f.mode.value, 'new');
+  f.context.onNewConversationBusy(true); f.context.showSubmission();
+  f.context.onDirectSubmitted('created');
+  assert.deepEqual(refresh, [['host',true]]);
+  assert.equal(f.mode.value,'list');
+  assert.equal(f.creating.value,false);
+  assert.ok(f.calls.some(([kind,id])=>kind==='cancel'&&id==='created'));
+});
+
 /** 用真实工作区逻辑验证返回目标，避免列表外观与刷新入口不一致。 */
 async function detail(options = {}) {
   const f = workspaceFixture({...options, props:{detailRoute:true, ...options.props}});
