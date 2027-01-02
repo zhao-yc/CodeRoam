@@ -175,10 +175,14 @@ fn project_label(cwd: &str) -> &str {
 }
 
 pub(crate) fn open_index(home: &Path) -> Result<Connection, IndexError> {
-    if !home.is_absolute() {
+    open_readonly(&home.join("state_5.sqlite"), Duration::from_millis(1500))
+}
+
+/// 只读打开已核对实例下的固定索引，缺库或符号链接均不尝试创建、修复或跟随。
+pub(crate) fn open_readonly(path: &Path, wait: Duration) -> Result<Connection, IndexError> {
+    if !path.is_absolute() {
         return Err(IndexError::Unavailable);
     }
-    let path = home.join("state_5.sqlite");
     match path.symlink_metadata() {
         Ok(info) if info.is_file() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -192,7 +196,7 @@ pub(crate) fn open_index(home: &Path) -> Result<Connection, IndexError> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    db.busy_timeout(Duration::from_millis(1500))?;
+    db.busy_timeout(wait)?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     Ok(db)
 }

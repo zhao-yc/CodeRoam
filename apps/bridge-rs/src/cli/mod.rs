@@ -1,6 +1,7 @@
 mod config;
 mod conversation;
 mod images;
+mod list_activity;
 mod observer;
 mod routes;
 mod settings_cache;
@@ -84,6 +85,7 @@ struct Instance {
     seq: u64,
     revision: u64,
     viewers: HashSet<String>,
+    list_activity: list_activity::Watch,
     refresh: bool,
 }
 
@@ -100,6 +102,7 @@ impl Instance {
                 self.generation = Uuid::new_v4().to_string();
                 self.seq = 0;
                 self.viewers.clear();
+                self.list_activity = Default::default();
                 if self
                     .outgoing
                     .send(Output::Ready(
@@ -118,6 +121,7 @@ impl Instance {
                         next=rx.recv()=>match next{
                             Some(Input::Disconnected)=>{
                                 self.viewers.clear();
+                                self.list_activity = Default::default();
                                 server.sessions.retain(|_,s|{s.devices.clear();s.observer.is_none()});
                             },
                             Some(Input::Request(r,work))=>{
@@ -182,9 +186,16 @@ impl Instance {
                 .call("thread/unsubscribe", json!({"threadId":id}))
                 .await?;
         }
-        if self.refresh && self.signals.background_enabled() && !self.viewers.is_empty() {
+        // 外部桌面的开始和结束不会通知这个 CLI。只在有人订阅且允许后台同步时补查。
+        if !self.viewers.is_empty() && self.signals.background_enabled()
+            && (self.refresh || self.list_activity.due())
+        {
             self.refresh = false;
+            self.list_activity.defer();
             if let Ok(mut event) = self.list(server, &json!({})).await {
+                if !self.list_activity.changed(&event["threads"]) {
+                    return Ok(());
+                }
                 event["v"] = json!(1);
                 event["type"] = json!("threads.event");
                 event["hostId"] = json!(self.id);
@@ -317,6 +328,7 @@ pub(crate) async fn run(
             seq: 0,
             revision: 0,
             viewers: HashSet::new(),
+            list_activity: Default::default(),
             refresh: false,
         };
         hosts.insert(

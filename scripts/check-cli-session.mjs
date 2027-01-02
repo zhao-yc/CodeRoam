@@ -77,7 +77,7 @@ const relay = createRelay({identities:[
   {id:hostId,hostId,role:'host',tokenSha256:tokenHash(hostToken)},
   {id:'cli-test',role:'mobile',hostIds:[hostId],tokenSha256:tokenHash(phoneToken)},
 ]});
-let worker, phone, generation;
+let worker, phone, generation, control;
 async function disconnect() {
   if (!worker || worker.exitCode !== null) return;
   const exit = once(worker,'exit');
@@ -146,7 +146,7 @@ try {
     const hosts = online(await next(m=>online(m)?.length===(multiInstance?2:1),'实例上线'));
     generation = hosts.find(h=>h.id===hostId).instanceGeneration;
     // 本机开关跨守护重启保留。暂停期间继续验收显式订阅、发送和审批。
-    const control = async message => {
+    control = async message => {
       const answer = once(output,'line',{signal:AbortSignal.timeout(6000)});
       worker.stdin.write(JSON.stringify(message)+'\n');
       const reply = JSON.parse((await answer)[0]);
@@ -197,7 +197,10 @@ try {
   await request('approval.reply',{threadId,turnId:approval.turnId,approvalId:approval.id,decision:'decline'});
   await event(s=>!s.activeTurnId && !s.approvals.length,'审批后完成');
   console.log('通过：真实 CLI 审批、手机协议拒绝与解决回执');
+  // 普通启动也在列表订阅期间开启后台同步，随后恢复关闭以验证跨重启保留。
+  assert.equal(await control({type:'set_background_sync',enabled:true}),true);
   await observeExternal(home);
+  assert.equal(await control({type:'set_background_sync',enabled:false}),false);
   await disconnect();
   const other = await connect(true);
   const isolated = await request('threads.list',{},{hostId:other.id,expectedGeneration:other.instanceGeneration});

@@ -46,7 +46,10 @@ impl Instance {
             let page = server.call("thread/list", query.clone()).await?;
             let data = page["data"].as_array().ok_or(BAD)?;
             for row in data {
-                if let Ok(summary) = conversation::summary(row) {
+                if let Ok(mut summary) = conversation::summary(row) {
+                    if !archived && row["status"]["type"] == "active" {
+                        summary["status"] = json!("active");
+                    }
                     rows.insert(row["id"].as_str().unwrap().to_owned(), summary);
                 }
             }
@@ -68,6 +71,9 @@ impl Instance {
             .skip(offset)
             .take(limit)
             .collect::<Vec<_>>();
+        if !archived {
+            list_activity::enrich(&self.home, &mut threads, &server.sessions);
+        }
         for row in &mut threads {
             if let Some(s) = row["id"].as_str().and_then(|key| server.sessions.get(key)) {
                 row["activeTurnId"] = json!(s.current().unwrap_or(""));
@@ -371,14 +377,22 @@ impl Instance {
                 .journal
                 .status(&r.device_id, identifier(&p["commandId"]).ok_or(BAD)?)
                 .map_err(|_| UNKNOWN),
-            "threads.list" | "threads.watch" => {
-                if r.method == "threads.watch" {
-                    self.viewers.insert(r.device_id.clone());
+            "threads.list" => self.list(server, p).await,
+            "threads.watch" => {
+                let result = self.list(server, &json!({})).await?;
+                // 后加入的设备不能更新共同基线，避免先前的查看者错过一次变化。
+                if self.viewers.is_empty() {
+                    self.list_activity.changed(&result["threads"]);
+                    self.list_activity.defer();
                 }
-                self.list(server, p).await
+                self.viewers.insert(r.device_id.clone());
+                Ok(result)
             }
             "threads.unwatch" => {
                 self.viewers.remove(&r.device_id);
+                if self.viewers.is_empty() {
+                    self.list_activity = Default::default();
+                }
                 Ok(json!({"ok":true}))
             }
             "projects.list" => config::projects(&self.home, self.roots.as_deref()),
