@@ -10,7 +10,7 @@ export const WRITE_METHODS = new Set(['turn.send', 'turn.retry', 'turn.steer', '
 // 分片使用独立幂等存储，正文不进入操作账本。
 export const UPLOAD_METHODS = new Set(['attachment.begin', 'attachment.chunk', 'attachment.finish', 'attachment.abort']);
 // 中转内的显示偏好更新不属于需要桌面核对的会话写操作。
-export const RELAY_METHODS = new Set(['host.profile.update']);
+export const RELAY_METHODS = new Set(['host.profile.update', 'host.list.remove']);
 READ_METHODS.add('projects.list');
 // 查看确认是可重复的已读状态更新，不发送指令，也不进入桌面任务队列。
 READ_METHODS.add('thread.read');
@@ -135,6 +135,11 @@ export function validateRequest(message) {
   if (message.method === 'threads.list') {
     const p=message.params;
     if(Object.keys(p).some(key=>!['limit','offset','search','archived','includeUsage'].includes(key)) || (p.archived!==undefined&&typeof p.archived!=='boolean') || (p.includeUsage!==undefined&&typeof p.includeUsage!=='boolean') || (p.limit!==undefined&&(!Number.isInteger(p.limit)||p.limit<1||p.limit>100)) || (p.offset!==undefined&&(!Number.isInteger(p.offset)||p.offset<0||p.offset>10000)) || (p.search!==undefined&&(typeof p.search!=='string'||p.search.length>100)))throw new BridgeError('BAD_PARAMS','聊天列表参数无效');
+  }
+  if (message.method === 'host.list.remove') {
+    requireString(message.hostId, '电脑编号', 200);
+    if (Object.keys(message.params).length) throw new BridgeError('BAD_PARAMS', '删除离线电脑不接受额外参数');
+    return message;
   }
   if (message.method === 'host.profile.update') {
     requireString(message.hostId, '电脑编号', 200);

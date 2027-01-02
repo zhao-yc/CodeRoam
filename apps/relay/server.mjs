@@ -4,11 +4,12 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { MAX_MESSAGE_BYTES, isMutatingRequest, validateRequest, validateDraftId, validDraftRevision, validConversationPreviewEvent, validTaskSnapshot, matchesToken, errorPayload, BridgeError } from '../../packages/protocol/contracts.mjs';
 import { HostProfiles } from './host-profiles.mjs';
 import { HostInstances } from './host-instances.mjs';
+import { HostRemovals } from './host-removals.mjs';
 import { ConversationCacheRoutes } from './conversation-cache-routes.mjs';
 import { REQUEST_DIAGNOSTICS_VERSION } from '../../packages/protocol/request-diagnostics.mjs';
 
 /** 只中转已配对设备的白名单请求；模型凭据始终留在电脑端。 */
-export function createRelay({ identities, requestTimeoutMs = 15000, heartbeatMs = 15000, allowedOrigins = [], profiles = new HostProfiles(), instances = new HostInstances(), diagnostics = null }) {
+export function createRelay({ identities, requestTimeoutMs = 15000, heartbeatMs = 15000, allowedOrigins = [], profiles = new HostProfiles(), instances = new HostInstances(), removals = new HostRemovals(), diagnostics = null }) {
   if (!Array.isArray(identities) || identities.length === 0) throw new Error('中转服务缺少设备鉴权配置');
   const hosts = new Map();
   const mobiles = new Set();
@@ -49,11 +50,23 @@ export function createRelay({ identities, requestTimeoutMs = 15000, heartbeatMs 
     const row = instances.row(id), parent = row?.parentId ?? id;
     return hosts.has(id) && (!instances.managed.has(parent) || row?.online === true);
   };
-  const hostList = identity => instances.ids(identity.hostIds).map(hostId => {
-    const row = instances.row(hostId);
-    return { ...profiles.computer(hostId, hostOnline(hostId)), ...(row ? { parentHostId: row.parentId, instanceGeneration: row.generation ?? '', ...(!hostOnline(hostId) && row.reason ? { unavailableReason: row.reason } : {}) } : {}) };
-  });
-  const notifyHosts = () => { for (const mobile of mobiles) send(mobile, { v: 1, type: 'hosts', hosts: hostList(mobile.identity) }); };
+  // 先按授权取清单，再分离隐藏项，避免手机把删除列表项误判成撤销聊天访问权限。
+  const hostList = identity => {
+    const hosts = [], removedHosts = [];
+    for (const hostId of instances.ids(identity.hostIds)) {
+      const row = instances.row(hostId), online = hostOnline(hostId);
+      const computer = { ...profiles.computer(hostId, online), ...(row ? { parentHostId: row.parentId, instanceGeneration: row.generation ?? '', ...(!online && row.reason ? { unavailableReason: row.reason } : {}) } : {}) };
+      if (!online && removals.has(identity.id, hostId)) removedHosts.push({ ...computer, listIndex: hosts.length + removedHosts.length });
+      else hosts.push(computer);
+    }
+    return { hosts, removedHosts };
+  };
+  const notifyHosts = deviceId => {
+    removals.restoreOnline(hostOnline);
+    for (const mobile of mobiles) {
+      if (deviceId === undefined || deviceId === mobile.identity.id) send(mobile, { v: 1, type: 'hosts', ...hostList(mobile.identity) });
+    }
+  };
   const complete = transportId => {
     const entry = pending.get(transportId);
     if (!entry) return null;
@@ -168,7 +181,7 @@ export function createRelay({ identities, requestTimeoutMs = 15000, heartbeatMs 
       notifyHosts();
     } else if (identity.role === 'mobile') {
       mobiles.add(socket);
-      send(socket, { v: 1, type: 'welcome', role: 'mobile', deviceId: identity.id, hosts: hostList(identity), capabilities: { hostProfiles: true, hostInstances: true, conversationCache: true, conversationPreview: true } });
+      send(socket, { v: 1, type: 'welcome', role: 'mobile', deviceId: identity.id, ...hostList(identity), capabilities: { hostProfiles: true, hostRemoval: true, hostInstances: true, conversationCache: true, conversationPreview: true } });
       notifyPresence();
     } else { socket.close(1008, '设备角色不受支持'); return; }
     socket.on('error', () => {});
@@ -336,6 +349,14 @@ export function createRelay({ identities, requestTimeoutMs = 15000, heartbeatMs 
         diagnostic = diagnostics?.context({ ...message, deviceId: identity.id });
         if (message.method === 'ping') { send(socket, { v: 1, type: 'response', requestId: message.requestId, result: { now: Date.now() } }); return; }
         if (!instances.authorized(identity.hostIds, message.hostId)) throw new BridgeError('HOST_FORBIDDEN', '这台电脑不在当前手机的授权范围内');
+        // 配对来自已认证连接。检查和保存之间不让出事件循环，避免误删刚上线的电脑。
+        if (message.method === 'host.list.remove') {
+          if (hostOnline(message.hostId)) throw new BridgeError('HOST_ONLINE', '电脑已上线，不能删除');
+          removals.remove(identity.id, message.hostId);
+          notifyHosts(identity.id);
+          send(socket, { v: 1, type: 'response', requestId: message.requestId, result: { ok: true } });
+          return;
+        }
         // 外观设置只在中转处理，允许电脑离线，不进入桌面指令和会话操作账本。
         if (message.method === 'host.profile.update') {
           profiles.update(message.hostId, message.params);
@@ -437,6 +458,7 @@ export function createRelay({ identities, requestTimeoutMs = 15000, heartbeatMs 
 
   const heartbeat = setInterval(() => {
     cacheRoutes.prune();
+    if (removals.dirty) removals.restoreOnline(hostOnline);
     // 授权登记由现有策略维护；周期重算可同时反映授权范围撤销。
     notifyPresence();
     for (const socket of sockets.clients) {

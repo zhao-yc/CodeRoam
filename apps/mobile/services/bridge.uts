@@ -9,7 +9,7 @@ import type { ExecutionSettings } from './execution-settings.uts'
 import { acceptSubmissionSnapshot, supportsSubmissionTasks } from './submission-task-state.uts'
 import { submitTaskCommand } from './submission-tasks.uts'
 
-export type Computer = { id: string, label: string, online: boolean, icon?: string, hostname?: string, connectionType?: string, lastConnectedAt?: number, profileRevision?: number, parentHostId?: string, instanceGeneration?: string, unavailableReason?: string }
+export type Computer = { id: string, label: string, online: boolean, icon?: string, hostname?: string, connectionType?: string, lastConnectedAt?: number, profileRevision?: number, parentHostId?: string, instanceGeneration?: string, unavailableReason?: string, listIndex?: number }
 // 图标只允许随包资源，旧中转或未知值继续显示笔记本。
 export function computerIcon(computer: Computer | null): string { const icon = computer?.icon ?? ''; return ['code', 'terminal', 'laptop', 'desktop'].indexOf(icon) >= 0 ? icon : 'laptop' }
 export type NotificationAction = { kind: string, id: string, turnId: string }
@@ -180,24 +180,38 @@ class MobileBridge {
     } catch (_) { return [] as string[] }
   }
 
-  // 只保存当前配对的列表偏好。再检查实时离线状态，避免确认期间恢复在线的设备被移除。
-  removeOfflineComputer(id: string): boolean {
-    if (!connection.connected || !connection.computers.some((computer: Computer): boolean => computer.id == id && computer.online == false)) return false
-    if (connection.cacheNamespace.length == 0) throw new Error('无法保存电脑列表')
-    const ids = this.readRemovedComputers()
-    if (ids.indexOf(id) < 0) ids.push(id)
-    uni.setStorageSync(this.removedComputersKey(), JSON.stringify(ids))
-    connection.removedComputerIds = ids
-    return true
+  private supportsHostRemoval = false
+
+  // 不提前隐藏。中转确认保存后会向同一配对的所有连接广播清单。
+  removeOfflineComputer(id: string): Promise<UTSJSONObject> {
+    if (!connection.connected || !connection.computers.some((computer: Computer): boolean => computer.id == id && !computer.online)) {
+      return new Promise<UTSJSONObject>((_resolve, reject) => { reject(new Error('设备状态已更新，暂不能删除')) })
+    }
+    if (!this.supportsHostRemoval) return new Promise<UTSJSONObject>((_resolve, reject) => { reject(new Error('请更新中转服务后再删除离线电脑')) })
+    return this.requestForComputer(id, 'host.list.remove', {}, false)
   }
 
-  // 收到权威上线状态后恢复该设备的列表位置，保留其他离线设备的移除记录。
-  private restoreOnlineComputers() {
-    const ids = connection.removedComputerIds
-    const remaining = ids.filter((id: string): boolean => !connection.computers.some((computer: Computer): boolean => computer.id == id && computer.online))
-    if (remaining.length == ids.length) return
-    try { uni.setStorageSync(this.removedComputersKey(), JSON.stringify(remaining)) } catch (_) {}
-    connection.removedComputerIds = remaining
+  // 恢复完整授权顺序供聊天缓存和排序使用。旧手机离线时可能错过上线，重连须用中转快照覆盖本地副本。
+  private applyComputerList(envelope: UTSJSONObject) {
+    const computers = JSON.parse<Computer[]>(JSON.stringify(envelope['hosts'])) ?? [] as Computer[]
+    let ids = [] as string[]
+    if (this.supportsHostRemoval) {
+      const removed = JSON.parse<Computer[]>(JSON.stringify(envelope['removedHosts'] ?? [])) ?? [] as Computer[]
+      removed.forEach((item: Computer) => {
+        if (item.online || computers.some((computer: Computer): boolean => computer.id == item.id)) return
+        computers.splice(item.listIndex ?? computers.length, 0, item)
+        ids.push(item.id)
+      })
+    } else {
+      ids = connection.removedComputerIds.filter((id: string): boolean => !computers.some((computer: Computer): boolean => computer.id == id && computer.online))
+    }
+    if (JSON.stringify(ids) != JSON.stringify(connection.removedComputerIds)) {
+      connection.removedComputerIds = ids
+      if (connection.cacheNamespace.length > 0) {
+        try { uni.setStorageSync(this.removedComputersKey(), JSON.stringify(ids)) } catch (_) {}
+      }
+    }
+    connection.computers = this.sortComputers(computers)
   }
 
   // 顺序按当前配对保存在本机，不改变执行电脑或向桌面提交操作。
@@ -519,10 +533,10 @@ class MobileBridge {
       clearTimeout(this.handshakeTimer)
       const capabilities = envelope['capabilities'] as UTSJSONObject | null
       connection.supportsHostProfiles = capabilities?.getBoolean('hostProfiles') == true
+      this.supportsHostRemoval = capabilities?.getBoolean('hostRemoval') == true
       connection.supportsConversationCache = capabilities?.getBoolean('conversationCache') == true
       connection.supportsConversationPreview = capabilities?.getBoolean('conversationPreview') == true
-      connection.computers = this.sortComputers(JSON.parse<Computer[]>(JSON.stringify(envelope['hosts'])) ?? [])
-      this.restoreOnlineComputers()
+      this.applyComputerList(envelope)
       liveThreadLists.updates = [] as ThreadListUpdate[]
       this.connecting = false; connection.connectionAttempt = 0; this.attempts = 0; connection.connected = true; connection.status = '已连接'; connection.error = ''
       this.heartbeat()
@@ -530,8 +544,7 @@ class MobileBridge {
     } else if (type == 'hosts') {
       const previousComputers = connection.computers
       const wasOnline = connection.computers.some((computer: Computer): boolean => computer.id == connection.hostId && computer.online)
-      connection.computers = this.sortComputers(JSON.parse<Computer[]>(JSON.stringify(envelope['hosts'])) ?? [])
-      this.restoreOnlineComputers()
+      this.applyComputerList(envelope)
       liveThreadLists.updates = liveThreadLists.updates.filter((item: ThreadListUpdate): boolean => connection.computers.some((computer: Computer): boolean => computer.id == item.hostId && computer.online && (computer.instanceGeneration ?? '') == (previousComputers.find((previous: Computer): boolean => previous.id == item.hostId)?.instanceGeneration ?? '')) && previousComputers.some((computer: Computer): boolean => computer.id == item.hostId && computer.online))
       const online = connection.computers.some((computer: Computer): boolean => computer.id == connection.hostId && computer.online)
       const previousGeneration = previousComputers.find((computer: Computer): boolean => computer.id == connection.hostId)?.instanceGeneration ?? ''

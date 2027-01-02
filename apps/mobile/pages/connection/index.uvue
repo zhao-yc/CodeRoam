@@ -105,13 +105,17 @@ function confirmMaintenance(title: string, content: string, confirmText: string,
   }, fail: (_) => { if (alive && revision == pageRevision) confirming.value = false } })
 }
 
-// 删除只处理本机列表，已有任务仍可在任务记录中查看。
+// 删除只影响当前配对的列表。切换配对或离开页面后，旧请求不能修改新页面的状态。
 function removeComputer(computer: Computer) {
   const id = computer.id
-  confirmMaintenance('删除离线电脑', '将从本设备的列表移除「' + computer.label + '」。这台电脑或实例再次上线时会自动显示。', '删除', () => {
-    try {
-      notify(bridge.removeOfflineComputer(id) ? '已从列表删除' : '设备状态已更新，暂不能删除')
-    } catch (_) { notify('无法保存电脑列表，请检查本地存储权限') }
+  confirmMaintenance('删除离线电脑', '使用同一接入配置的所有手机都会移除「' + computer.label + '」。聊天和授权会保留，设备再次上线时会自动显示。', '删除', () => {
+    const revision = pageRevision
+    confirming.value = true
+    bridge.removeOfflineComputer(id).then((_: UTSJSONObject) => {
+      if (alive && revision == pageRevision) { confirming.value = false; notify('已从列表删除') }
+    }, (reason: Error) => {
+      if (alive && revision == pageRevision) { confirming.value = false; notify(reason.message) }
+    })
   }, false)
 }
 

@@ -646,53 +646,64 @@ test('电脑排序边界不写存储，保存失败保持原列表，损坏缓�
     f.storage.set('codex-mobile-computer-order-pair',bad);
     assert.equal(f.bridge.sortComputers(hosts).length,2);
   }
-  assert.match(fs.readFileSync(new URL('../apps/mobile/services/bridge.uts',import.meta.url),'utf8'),/this\.sortComputers\(JSON\.parse<Computer\[\]>/);
+  assert.match(fs.readFileSync(new URL('../apps/mobile/services/bridge.uts',import.meta.url),'utf8'),/connection\.computers = this\.sortComputers\(computers\)/);
 });
 
-test('离线电脑与子实例按配对移除，重新握手仍隐藏，上线后恢复原位置', () => {
+test('离线实例以中转快照为准，新手机、离线缓存和排序均保留正确的实例归属', async () => {
   const f = connectedFixture();
   const child = 'pc~00000000-0000-4000-8000-000000000002';
   const hosts = [{id: 'pc', online: true}, {id: child, online: false, parentHostId: 'pc'}, {id: 'old', online: false}];
-  f.bridge.foreground = false;
-  f.bridge.configure(JSON.stringify(f.bridge.config));
-  f.bridge.receive(utsObject({type: 'welcome', hosts}));
-  assert.equal(f.bridge.removeOfflineComputer('pc'), false);
-  assert.equal(f.bridge.removeOfflineComputer('unknown'), false);
-  assert.equal(f.bridge.removeOfflineComputer(child), true);
+  const capabilities = utsObject({hostRemoval: true});
+  const removed = {hosts: [hosts[0], hosts[2]], removedHosts: [{...hosts[1], listIndex: 1}]};
+  f.connection.activeThreadId = '';
+  f.connection.cacheNamespace = 'pair';
+  f.bridge.receive(utsObject({type: 'welcome', capabilities, hosts, removedHosts: []}));
+  await assert.rejects(f.bridge.removeOfflineComputer('pc'), /状态已更新/);
+  await assert.rejects(f.bridge.removeOfflineComputer('unknown'), /状态已更新/);
+  assert.equal(f.sent.length, 0);
+  const pending = f.bridge.removeOfflineComputer(child);
+  const request = f.sent[0];
+  assert.equal(request.method, 'host.list.remove');
+  assert.equal(request.hostId, child);
+  assert.deepEqual(request.params, {});
+  assert.equal(f.bridge.visibleComputers().length, 3);
+  f.bridge.receive(utsObject({type: 'hosts', ...removed}));
+  respond(f, request, {ok: true});
+  await pending;
   assert.equal(f.bridge.moveComputer('old', -1), true);
   assert.deepEqual(Array.from(f.bridge.visibleComputers(), computer => computer.id), ['old', 'pc']);
   assert.equal(f.connection.computers.length, 3);
   assert.equal(f.connection.hostId, 'pc');
-  assert.deepEqual(f.sent, []);
+  assert.deepEqual(JSON.parse(f.storage.get('codex-mobile-removed-computers-pair')), [child]);
 
-  const reopened = mobileFixture(f.storage);
-  reopened.bridge.foreground = false;
-  reopened.bridge.restore();
-  reopened.bridge.receive(utsObject({type: 'welcome', hosts}));
-  assert.deepEqual(Array.from(reopened.bridge.visibleComputers(), computer => computer.id), ['old', 'pc']);
-  reopened.bridge.receive(utsObject({type: 'hosts', hosts: hosts.map(computer => computer.id === child ? {...computer, online: true} : computer)}));
-  assert.deepEqual(Array.from(reopened.bridge.visibleComputers(), computer => computer.id), ['old', child, 'pc']);
-  reopened.bridge.receive(utsObject({type: 'hosts', hosts}));
-  assert.equal(reopened.bridge.visibleComputers().length, 3);
+  const fresh = mobileFixture();
+  fresh.bridge.receive(utsObject({type: 'welcome', capabilities, ...removed}));
+  assert.deepEqual(Array.from(fresh.bridge.visibleComputers(), computer => computer.id), ['pc', 'old']);
+  fresh.bridge.receive(utsObject({type: 'hosts', hosts: hosts.map(computer => computer.id === child ? {...computer, online: true} : computer), removedHosts: []}));
+  assert.equal(fresh.bridge.visibleComputers().length, 3);
 
-  reopened.bridge.removeOfflineComputer('old');
-  reopened.bridge.configure(JSON.stringify(reopened.bridge.config));
-  reopened.bridge.receive(utsObject({type: 'welcome', hosts}));
-  assert.equal(reopened.bridge.visibleComputers().length, 3);
+  // 原手机错过上线和下线，重新握手也必须清除旧的本地隐藏状态。
+  f.bridge.receive(utsObject({type: 'welcome', capabilities, hosts, removedHosts: []}));
+  assert.deepEqual(Array.from(f.bridge.visibleComputers(), computer => computer.id), ['old', child, 'pc']);
+  assert.deepEqual(JSON.parse(f.storage.get('codex-mobile-removed-computers-pair')), []);
 });
 
-test('移除前重新检查离线状态，断线或保存失败仍保留列表', () => {
+test('断线、旧中转、保存失败或确认期间上线均不误报删除成功', async () => {
   const f = connectedFixture();
-  f.connection.cacheNamespace = 'pair';
-  f.connection.computers = [{id: 'old', online: false}];
+  f.connection.activeThreadId = '';
+  const hosts = [{id: 'old', online: false}];
+  f.bridge.receive(utsObject({type: 'welcome', hosts}));
+  await assert.rejects(f.bridge.removeOfflineComputer('old'), /更新中转/);
   f.connection.connected = false;
-  assert.equal(f.bridge.removeOfflineComputer('old'), false);
-  f.connection.connected = true;
-  f.uni.setStorageSync = () => { throw new Error('模拟写入失败'); };
-  assert.throws(() => f.bridge.removeOfflineComputer('old'), /模拟写入失败/);
+  await assert.rejects(f.bridge.removeOfflineComputer('old'), /状态已更新/);
+  f.bridge.receive(utsObject({type: 'welcome', capabilities: utsObject({hostRemoval: true}), hosts, removedHosts: []}));
+  const pending = f.bridge.removeOfflineComputer('old');
+  respond(f, f.sent[0], {}, {code: 'REMOVAL_STORAGE_FAILED', message: '列表保存失败'});
+  await assert.rejects(pending, /列表保存失败/);
   assert.equal(f.bridge.visibleComputers().length, 1);
   f.connection.computers[0].online = true;
-  assert.equal(f.bridge.removeOfflineComputer('old'), false);
+  await assert.rejects(f.bridge.removeOfflineComputer('old'), /状态已更新/);
+  assert.equal(f.sent.length, 1);
 });
 
 test('问题首屏只接收展示副本，不接收答案和交互目标，实时确认会完整移除失效问题', async () => {
