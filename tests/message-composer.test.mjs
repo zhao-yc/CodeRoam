@@ -39,12 +39,12 @@ test('图片删除控件仅在可编辑时渲染，提交失败后恢复且实�
 });
 
 /** 执行真实组件脚本，区分 Web 与原生条件编译，并控制迟到布局回调。 */
-function fixture({web = true, id = 'composer-a', onSubmit = () => {}} = {}) {
+function fixture({web = true, id = 'composer-a', onSubmit = () => {}, document} = {}) {
   const events = [], frames = [], timers = new Map(), unmounts = [], reads = [];
   let timerId = 0;
   const props = {instanceId: id, resetKey: 'host:thread', active: true, text: '合成草稿', expanded: true, inputHeight: 64,
     images: [], files: [], plugins: [], mentions: [], disabled: false};
-  const context = {defineProps: () => props, withDefaults: (value, defaults) => Object.assign(value, {...defaults, ...value}),
+  const context = {document, defineProps: () => props, withDefaults: (value, defaults) => Object.assign(value, {...defaults, ...value}),
     defineEmits: () => (name, ...args) => { events.push({name, args}); if (name === 'submit') onSubmit(); }, ref: value => ({value}),
     computed: read => ({get value() { return read(); }}), watch() {}, nextTick: fn => frames.push(fn),
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; }, clearTimeout: id => timers.delete(id),
@@ -52,9 +52,51 @@ function fixture({web = true, id = 'composer-a', onSubmit = () => {}} = {}) {
     uni: {getElementById: id => { reads.push(id); return {getBoundingClientRect: () => ({height: 134})}; }}};
   let code = source.split('<script setup lang="uts">')[1].split('</script>')[0].replace(/^import .*\n/gm, '');
   code = code.replace(web ? /\/\/ #ifndef WEB[\s\S]*?\/\/ #endif/g : /\/\/ #ifdef WEB[\s\S]*?\/\/ #endif/g, '');
-  vm.runInNewContext(stripTypeScriptTypes(code, {mode: 'transform'}) + '\nglobalThis.ui={onInput,onKeydown,onConfirm,measureContent,visibleContentHeight,stageHeight,fileStatus};', context);
+  const webMethods = web ? ',configureMessageInput' : '';
+  vm.runInNewContext(stripTypeScriptTypes(code, {mode: 'transform'}) + `\nglobalThis.ui={onInput,onKeydown,onConfirm,measureContent,visibleContentHeight,stageHeight,fileStatus${webMethods}};`, context);
   return {props, events, frames, timers, reads, ui: context.ui, flush() { while (frames.length) frames.shift()(); }, unmount() { unmounts.forEach(fn => fn()); }};
 }
+
+test('Web 聊天框在预测文字和真实输入之间关联原生标签，切换实例和替换节点不重复或串用', () => {
+  const editors = new Map();
+  const document = {
+    getElementById: id => editors.get(id),
+    createElement: tag => ({tag, setAttribute(key, value) { this[key] = value; }}),
+  };
+  for (const id of ['composer-a', 'composer-b']) {
+    const nodes = [{textContent: '测试 code roam 和验证码'}];
+    const textarea = () => ({
+      ...document.createElement('textarea'),
+      get previousElementSibling() { return nodes[nodes.indexOf(this) - 1]; },
+      before(label) { nodes.splice(nodes.indexOf(this), 0, label); },
+    });
+    nodes.push(textarea());
+    editors.set(id + '-input', {querySelector: selector => nodes.find(node =>
+      selector === node.tag || selector === node.tag + '.' + node.className)});
+    const f = fixture({id, document});
+    for (const replace of [false, false, true]) {
+      if (replace) nodes[2] = textarea();
+      f.ui.configureMessageInput();
+      f.flush();
+      assert.equal(nodes.length, 3);
+      const [, label, input] = nodes;
+      assert.equal(label.tag, 'label');
+      assert.equal(label.textContent, '聊天消息');
+      assert.match(label.style, /clip-path:inset\(50%\)/);
+      assert.match(label.style, /pointer-events:none/);
+      assert.equal(label.for, input.id);
+      assert.equal(input.id, id + '-message');
+      assert.equal(input.autocomplete, 'off');
+      assert.equal(input.name, 'chat-message');
+      assert.equal(input['aria-label'], label.textContent);
+    }
+    f.ui.configureMessageInput();
+    f.unmount();
+    nodes[2] = textarea();
+    f.flush();
+    assert.equal(nodes[2].id, undefined);
+  }
+});
 
 test('Web 回车只请求提交一次，确认事件不重复提交，换行与输入法选词保持默认行为', () => {
   const f = fixture();

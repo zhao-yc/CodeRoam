@@ -84,15 +84,30 @@ let alive = true, layoutRevision = 0, layoutTimer = 0
 let synchronizedText: string | null = null
 
 // #ifdef WEB
-// uni-app x 的属性会落在外层组件，需直接标记内部文本框，避免被密码管理器误判为登录字段。
+// uni-app x 在真实文本框前另绘占位文字。仅设置 autocomplete 和 aria-label 时，
+// iCloud 仍可能向前扫描预测与聊天记录，把独立的 code 当成验证码提示。
 function configureMessageInput() {
   nextTick(() => {
     if (!alive) return
-    const input = document.getElementById(props.instanceId)?.querySelector('textarea')
+    const editor = document.getElementById(props.instanceId + '-input')
+    if (editor == null) return
+    const input = editor.querySelector('textarea')
     if (input == null) return
+    input.id = props.instanceId + '-message'
     input.setAttribute('autocomplete', 'off')
     input.setAttribute('name', 'chat-message')
     input.setAttribute('aria-label', '聊天消息')
+    // 原生标签紧邻输入节点，限定字段说明的范围。用裁剪保留可访问名称，不占用编辑区或拦截点击。
+    const existing = editor.querySelector('label.chat-message-label')
+    const label = existing ?? document.createElement('label')
+    if (label == null) return
+    if (existing == null) {
+      label.className = 'chat-message-label'
+      label.textContent = '聊天消息'
+      label.setAttribute('style', 'position:absolute;top:0;left:0;clip-path:inset(50%);white-space:nowrap;pointer-events:none')
+    }
+    label.setAttribute('for', input.id)
+    if (input.previousElementSibling != label) input.before(label)
   })
 }
 // Web 禁用状态变化时可能替换内部节点，重新应用同样的自动填充设置。
